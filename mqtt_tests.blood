@@ -1,0 +1,788 @@
+/// Deep unit tests for OASIS MQTT v3.1.1 & v5.0:
+/// Variable Byte Integers, strict UTF-8 §1.5.4 validation, fixed-header flags §2.1.3,
+/// all 15 Control Packets across both protocol versions, all 27 MQTT 5.0 Properties,
+/// compact reason-code omission, stream decoding, and protocol error rejection.
+namespace mqtt_stomp
+
+priv fn vec_of_bytes(s: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "mqtt varint: boundary values, roundtrip, overlong and >4-byte rejection" {
+    let vals: Vec<u32> = [
+        0u32,
+        1u32,
+        127u32,
+        128u32,
+        16_383u32,
+        16_384u32,
+        2_097_151u32,
+        2_097_152u32,
+        268_435_455u32,
+    ]
+    let lens: Vec<u64> = [1u64, 1u64, 1u64, 2u64, 2u64, 3u64, 3u64, 4u64, 4u64]
+
+    for i in 0u64..vals.len() {
+        let v: u32 = vals[i]
+        let expected_len: u64 = lens[i]
+        assert varint_encoded_len(v)? == expected_len
+        let enc: Vec<u8> = encode_varint(v)?
+        assert enc.len() == expected_len
+        let (dec, consumed): (u32, u64) = decode_varint_at(enc, 0u64)?
+        assert dec == v
+        assert consumed == expected_len
+    }
+
+    // Exact OASIS MQTT §1.5.5 Table 1-1 wire bytes
+    assert encode_varint(0u32)? == [0x00u8]
+    assert encode_varint(127u32)? == [0x7Fu8]
+    assert encode_varint(128u32)? == [0x80u8, 0x01u8]
+    assert encode_varint(16_383u32)? == [0xFFu8, 0x7Fu8]
+    assert encode_varint(16_384u32)? == [0x80u8, 0x80u8, 0x01u8]
+    assert encode_varint(2_097_151u32)? == [0xFFu8, 0xFFu8, 0x7Fu8]
+    assert encode_varint(2_097_152u32)? == [0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    assert encode_varint(268_435_455u32)? == [0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8]
+
+    // Out-of-range value rejected
+    assert (try encode_varint(268_435_456u32)) == .Err(.VarintOutOfRange { value: 268_435_456u32 })
+
+    // Overlong encodings strictly rejected
+    let ov1: Vec<u8> = [0x80u8, 0x00u8]
+    let ov2: Vec<u8> = [0x81u8, 0x00u8]
+    let ov3: Vec<u8> = [0x80u8, 0x80u8, 0x00u8]
+    let ov4: Vec<u8> = [0x80u8, 0x80u8, 0x80u8, 0x00u8]
+    assert (try decode_varint_at(ov1, 0u64)) == .Err(.OverlongVarint { at: 1u64 })
+    assert (try decode_varint_at(ov2, 0u64)) == .Err(.OverlongVarint { at: 1u64 })
+    assert (try decode_varint_at(ov3, 0u64)) == .Err(.OverlongVarint { at: 2u64 })
+    assert (try decode_varint_at(ov4, 0u64)) == .Err(.OverlongVarint { at: 3u64 })
+
+    // >4-byte varint rejected
+    let too_long: Vec<u8> = [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+    assert (try decode_varint_at(too_long, 0u64)) == .Err(.MalformedVarint { at: 3u64 })
+
+    // Incomplete varints
+    let empty: Vec<u8> = []
+    let cut1: Vec<u8> = [0x80u8]
+    let cut3: Vec<u8> = [0x80u8, 0x80u8, 0x80u8]
+    assert (try decode_varint_at(empty, 0u64)) == .Err(.Incomplete)
+    assert (try decode_varint_at(cut1, 0u64)) == .Err(.Incomplete)
+    assert (try decode_varint_at(cut3, 0u64)) == .Err(.Incomplete)
+}
+
+test "mqtt utf8 §1.5.4: rejects NUL, C0/C1 controls, non-characters, surrogates; keeps BOM and Unicode" {
+    assert validate_mqtt_utf8("sensors/temp-01")
+    assert validate_mqtt_utf8("são-paulo/温度/🌡")
+    // U+FEFF (BOM) MUST be accepted and preserved per MQTT §1.5.4
+    let bom: Vec<u8> = [0xEFu8, 0xBBu8, 0xBFu8, 0x61u8]
+    assert validate_mqtt_utf8(bom)
+
+    // NUL U+0000 rejected
+    let with_nul: Vec<u8> = [0x61u8, 0x00u8, 0x62u8]
+    assert !validate_mqtt_utf8(with_nul)
+    assert (try validate_mqtt_utf8_range(with_nul, 0u64, 3u64)) == .Err(.ForbiddenUtf8Char { codepoint: 0u32, at: 1u64 })
+
+    // C0 controls U+0001..U+001F rejected
+    let c0_soh: Vec<u8> = [0x01u8]
+    let c0_lf: Vec<u8> = [0x0Au8]
+    let c0_us: Vec<u8> = [0x1Fu8]
+    assert !validate_mqtt_utf8(c0_soh)
+    assert !validate_mqtt_utf8(c0_lf)
+    assert !validate_mqtt_utf8(c0_us)
+
+    // DEL U+007F and C1 controls U+0080..U+009F rejected
+    let del: Vec<u8> = [0x7Fu8]
+    let c1_lo: Vec<u8> = [0xC2u8, 0x80u8] // U+0080
+    let c1_hi: Vec<u8> = [0xC2u8, 0x9Fu8] // U+009F
+    let nbsp: Vec<u8> = [0xC2u8, 0xA0u8]  // U+00A0 (valid!)
+    assert !validate_mqtt_utf8(del)
+    assert !validate_mqtt_utf8(c1_lo)
+    assert !validate_mqtt_utf8(c1_hi)
+    assert validate_mqtt_utf8(nbsp)
+
+    // Non-characters U+FDD0..U+FDEF, U+FFFE, U+FFFF, U+1FFFE, U+10FFFF rejected
+    let nc_fdd0: Vec<u8> = [0xEFu8, 0xB7u8, 0x90u8] // U+FDD0
+    let nc_fdef: Vec<u8> = [0xEFu8, 0xB7u8, 0xAFu8] // U+FDEF
+    let nc_fffe: Vec<u8> = [0xEFu8, 0xBFu8, 0xBEu8] // U+FFFE
+    let nc_ffff: Vec<u8> = [0xEFu8, 0xBFu8, 0xBFu8] // U+FFFF
+    let nc_1fffe: Vec<u8> = [0xF0u8, 0x9Fu8, 0xBFu8, 0xBEu8] // U+1FFFE
+    let nc_10ffff: Vec<u8> = [0xF4u8, 0x8Fu8, 0xBFu8, 0xBFu8] // U+10FFFF
+    assert !validate_mqtt_utf8(nc_fdd0)
+    assert !validate_mqtt_utf8(nc_fdef)
+    assert !validate_mqtt_utf8(nc_fffe)
+    assert !validate_mqtt_utf8(nc_ffff)
+    assert !validate_mqtt_utf8(nc_1fffe)
+    assert !validate_mqtt_utf8(nc_10ffff)
+
+    // Malformed UTF-8: surrogate U+D800, overlong '/', >U+10FFFF
+    let surrogate: Vec<u8> = [0xEDu8, 0xA0u8, 0x80u8]
+    let overlong_slash: Vec<u8> = [0xC0u8, 0xAFu8]
+    let above_max: Vec<u8> = [0xF4u8, 0x90u8, 0x80u8, 0x80u8]
+    assert !validate_mqtt_utf8(surrogate)
+    assert !validate_mqtt_utf8(overlong_slash)
+    assert !validate_mqtt_utf8(above_max)
+}
+
+test "mqtt fixed header flags §2.1.3: PUBREL/SUBSCRIBE/UNSUBSCRIBE require 0b0010, PUBLISH rejects QoS 3 and DUP+QoS0" {
+    // Reserved packet type 0 rejected
+    let pt0: Vec<u8> = [0x00u8, 0x00u8]
+    assert peek_mqtt_packet(pt0) == .Invalid(.InvalidPacketType { raw: 0u8 })
+
+    // PUBREL (6), SUBSCRIBE (8), UNSUBSCRIBE (10) MUST have flags == 0x02
+    let bad_pubrel: Vec<u8> = [0x60u8, 0x02u8, 0x00u8, 0x01u8]
+    let bad_sub: Vec<u8> = [0x80u8, 0x05u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x61u8]
+    let bad_unsub: Vec<u8> = [0xA0u8, 0x05u8, 0x00u8, 0x01u8, 0x00u8, 0x01u8, 0x61u8]
+    assert peek_mqtt_packet(bad_pubrel) == .Invalid(.InvalidHeaderFlags { packet_type: 6u8, flags: 0u8 })
+    assert peek_mqtt_packet(bad_sub) == .Invalid(.InvalidHeaderFlags { packet_type: 8u8, flags: 0u8 })
+    assert peek_mqtt_packet(bad_unsub) == .Invalid(.InvalidHeaderFlags { packet_type: 10u8, flags: 0u8 })
+
+    // CONNECT, CONNACK, PUBACK, PUBREC, PUBCOMP, SUBACK, UNSUBACK, PINGREQ, PINGRESP, DISCONNECT, AUTH MUST have flags == 0
+    let bad_connect: Vec<u8> = [0x11u8, 0x00u8]
+    let bad_ping: Vec<u8> = [0xC1u8, 0x00u8]
+    let bad_ping_rem: Vec<u8> = [0xC0u8, 0x01u8, 0x00u8]
+    let bad_disc: Vec<u8> = [0xE2u8, 0x00u8]
+    let bad_auth: Vec<u8> = [0xF1u8, 0x00u8]
+    assert peek_mqtt_packet(bad_connect) == .Invalid(.InvalidHeaderFlags { packet_type: 1u8, flags: 1u8 })
+    assert peek_mqtt_packet(bad_ping) == .Invalid(.InvalidHeaderFlags { packet_type: 12u8, flags: 1u8 })
+    assert peek_mqtt_packet(bad_ping_rem) == .Invalid(.InvalidRemainingLength { expected: 0u64, found: 1u64 })
+    assert peek_mqtt_packet(bad_disc) == .Invalid(.InvalidHeaderFlags { packet_type: 14u8, flags: 2u8 })
+    assert peek_mqtt_packet(bad_auth) == .Invalid(.InvalidHeaderFlags { packet_type: 15u8, flags: 1u8 })
+
+    // PUBLISH QoS == 3 (0b0110) rejected; DUP == 1 with QoS == 0 (0b1000) rejected
+    let pub_qos3: Vec<u8> = [0x36u8, 0x03u8, 0x00u8, 0x01u8, 0x61u8]
+    let pub_dup_qos0: Vec<u8> = [0x38u8, 0x03u8, 0x00u8, 0x01u8, 0x61u8]
+    assert peek_mqtt_packet(pub_qos3) == .Invalid(.InvalidHeaderFlags { packet_type: 3u8, flags: 6u8 })
+    assert peek_mqtt_packet(pub_dup_qos0) == .Invalid(.InvalidHeaderFlags { packet_type: 3u8, flags: 8u8 })
+}
+
+test "mqtt v3.1.1: all 14 packets roundtrip + AUTH rejection + wire checks" {
+    // 1. CONNECT (full with Last Will, Username, Binary Password)
+    let conn: MqttPacket = .Connect(ConnectPacket {
+        version: .V3_1_1,
+        client_id: "device-42",
+        clean_start: true,
+        keep_alive: 60u16,
+        will: .Some(LastWill {
+            topic: "devices/42/status",
+            payload: vec_of_bytes("offline"),
+            qos: .AtLeastOnce,
+            retain: true,
+            properties: MqttProperties.empty(),
+        }),
+        username: .Some("iot-user"),
+        password: .Some([0x00u8, 0xDEu8, 0xADu8, 0xBEu8, 0xEFu8]),
+        properties: MqttProperties.empty(),
+    })
+    let w_conn: Vec<u8> = encode_mqtt_packet(conn, .V3_1_1)?
+    assert decode_mqtt_packet_exact(w_conn, .V3_1_1)? == conn
+    let (auto_conn, auto_len): (ConnectPacket, u64) = decode_connect_packet(w_conn)?
+    assert auto_len == w_conn.len()
+    assert auto_conn.version == .V3_1_1
+
+    // v3.1.1 forbids password without username
+    let bad_pw_v3: MqttPacket = .Connect(ConnectPacket {
+        version: .V3_1_1,
+        client_id: "c1",
+        clean_start: true,
+        keep_alive: 30u16,
+        will: .None,
+        username: .None,
+        password: .Some([0x01u8]),
+        properties: MqttProperties.empty(),
+    })
+    assert (try encode_mqtt_packet(bad_pw_v3, .V3_1_1)).is_err()
+
+    // 2. CONNACK
+    let ca: MqttPacket = .ConnAck(ConnAckPacket {
+        session_present: true,
+        reason_code: RC_SUCCESS,
+        properties: MqttProperties.empty(),
+    })
+    let w_ca: Vec<u8> = encode_mqtt_packet(ca, .V3_1_1)?
+    assert w_ca == [0x20u8, 0x02u8, 0x01u8, 0x00u8]
+    assert decode_mqtt_packet_exact(w_ca, .V3_1_1)? == ca
+
+    let ca_err: MqttPacket = .ConnAck(ConnAckPacket {
+        session_present: false,
+        reason_code: RC_V3_NOT_AUTHORIZED,
+        properties: MqttProperties.empty(),
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(ca_err, .V3_1_1)?, .V3_1_1)? == ca_err
+
+    // session_present=true with non-zero return code MUST fail
+    let bad_ca: Vec<u8> = [0x20u8, 0x02u8, 0x01u8, 0x05u8]
+    assert (try decode_mqtt_packet_exact(bad_ca, .V3_1_1)) == .Err(.InvalidConnAckFlags { flags: 0x01u8 })
+
+    // 3. PUBLISH QoS 0, QoS 1, QoS 2
+    let p0: MqttPacket = .Publish(PublishPacket {
+        dup: false,
+        qos: .AtMostOnce,
+        retain: true,
+        topic: "sensors/temp",
+        packet_id: .None,
+        properties: MqttProperties.empty(),
+        payload: [0x00u8, 0x16u8, 0x42u8],
+    })
+    let p1: MqttPacket = .Publish(PublishPacket {
+        dup: true,
+        qos: .AtLeastOnce,
+        retain: false,
+        topic: "sensors/hum",
+        packet_id: .Some(1024u16),
+        properties: MqttProperties.empty(),
+        payload: vec_of_bytes("{\"rh\":55}"),
+    })
+    let p2: MqttPacket = .Publish(PublishPacket {
+        dup: false,
+        qos: .ExactlyOnce,
+        retain: false,
+        topic: "payments/tx",
+        packet_id: .Some(65535u16),
+        properties: MqttProperties.empty(),
+        payload: [],
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(p0, .V3_1_1)?, .V3_1_1)? == p0
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(p1, .V3_1_1)?, .V3_1_1)? == p1
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(p2, .V3_1_1)?, .V3_1_1)? == p2
+
+    // 4-7. PUBACK, PUBREC, PUBREL, PUBCOMP
+    let pa: MqttPacket = .PubAck(PubAckPacket { packet_id: 7u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    let pr: MqttPacket = .PubRec(PubRecPacket { packet_id: 8u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    let pl: MqttPacket = .PubRel(PubRelPacket { packet_id: 9u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    let pc: MqttPacket = .PubComp(PubCompPacket { packet_id: 10u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    assert encode_mqtt_packet(pa, .V3_1_1)? == [0x40u8, 0x02u8, 0x00u8, 0x07u8]
+    assert encode_mqtt_packet(pr, .V3_1_1)? == [0x50u8, 0x02u8, 0x00u8, 0x08u8]
+    assert encode_mqtt_packet(pl, .V3_1_1)? == [0x62u8, 0x02u8, 0x00u8, 0x09u8]
+    assert encode_mqtt_packet(pc, .V3_1_1)? == [0x70u8, 0x02u8, 0x00u8, 0x0Au8]
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pa, .V3_1_1)?, .V3_1_1)? == pa
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pr, .V3_1_1)?, .V3_1_1)? == pr
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pl, .V3_1_1)?, .V3_1_1)? == pl
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pc, .V3_1_1)?, .V3_1_1)? == pc
+
+    // 8-9. SUBSCRIBE & SUBACK
+    let sub: MqttPacket = .Subscribe(SubscribePacket {
+        packet_id: 11u16,
+        properties: MqttProperties.empty(),
+        subscriptions: [
+            Subscription.new("sensors/+/temp", .AtLeastOnce),
+            Subscription.new("alerts/#", .ExactlyOnce),
+        ],
+    })
+    let w_sub: Vec<u8> = encode_mqtt_packet(sub, .V3_1_1)?
+    assert w_sub[0u64] == 0x82u8
+    assert decode_mqtt_packet_exact(w_sub, .V3_1_1)? == sub
+
+    let suback: MqttPacket = .SubAck(SubAckPacket {
+        packet_id: 11u16,
+        properties: MqttProperties.empty(),
+        reason_codes: [RC_SUCCESS, RC_GRANTED_QOS_1, RC_GRANTED_QOS_2, RC_UNSPECIFIED_ERROR],
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(suback, .V3_1_1)?, .V3_1_1)? == suback
+
+    // 10-11. UNSUBSCRIBE & UNSUBACK
+    let unsub: MqttPacket = .Unsubscribe(UnsubscribePacket {
+        packet_id: 12u16,
+        properties: MqttProperties.empty(),
+        filters: ["sensors/+/temp", "alerts/#"],
+    })
+    let w_unsub: Vec<u8> = encode_mqtt_packet(unsub, .V3_1_1)?
+    assert w_unsub[0u64] == 0xA2u8
+    assert decode_mqtt_packet_exact(w_unsub, .V3_1_1)? == unsub
+
+    let unsuback: MqttPacket = .UnsubAck(UnsubAckPacket {
+        packet_id: 12u16,
+        properties: MqttProperties.empty(),
+        reason_codes: [],
+    })
+    assert encode_mqtt_packet(unsuback, .V3_1_1)? == [0xB0u8, 0x02u8, 0x00u8, 0x0Cu8]
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(unsuback, .V3_1_1)?, .V3_1_1)? == unsuback
+
+    // 12-14. PINGREQ, PINGRESP, DISCONNECT
+    assert encode_mqtt_packet(.PingReq, .V3_1_1)? == [0xC0u8, 0x00u8]
+    assert encode_mqtt_packet(.PingResp, .V3_1_1)? == [0xD0u8, 0x00u8]
+    assert decode_mqtt_packet_exact([0xC0u8, 0x00u8], .V3_1_1)? == .PingReq
+    assert decode_mqtt_packet_exact([0xD0u8, 0x00u8], .V3_1_1)? == .PingResp
+
+    let disc: MqttPacket = .Disconnect(DisconnectPacket { reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    assert encode_mqtt_packet(disc, .V3_1_1)? == [0xE0u8, 0x00u8]
+    assert decode_mqtt_packet_exact([0xE0u8, 0x00u8], .V3_1_1)? == disc
+
+    // 15. AUTH strictly rejected in MQTT v3.1.1
+    let auth: MqttPacket = .Auth(AuthPacket { reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    assert (try encode_mqtt_packet(auth, .V3_1_1)) == .Err(.AuthNotSupportedInV3)
+    assert (try decode_mqtt_packet_exact([0xF0u8, 0x00u8], .V3_1_1)) == .Err(.AuthNotSupportedInV3)
+}
+
+test "mqtt v5.0: all 15 packets, all 27 properties, compact omission, shared subs, topic alias, auth" {
+    // 1. CONNECT v5.0 with properties + Will properties + password WITHOUT username (legal in v5.0!)
+    let cprops: MqttProperties = MqttProperties.empty()
+    cprops.push(.SessionExpiryInterval(3600u32))
+    cprops.push(.ReceiveMaximum(100u16))
+    cprops.push(.MaximumPacketSize(1_048_576u32))
+    cprops.push(.TopicAliasMaximum(16u16))
+    cprops.push(.RequestResponseInfo(true))
+    cprops.push(.RequestProblemInfo(false))
+    cprops.push(.AuthMethod("SCRAM-SHA-256"))
+    cprops.push(.AuthData([0x01u8, 0x02u8, 0x03u8]))
+    cprops.push_user_property("env", "prod")
+    cprops.push_user_property("region", "sa-east-1")
+
+    let wprops: MqttProperties = MqttProperties.empty()
+    wprops.push(.WillDelayInterval(15u32))
+    wprops.push(.PayloadFormatIndicator(1u8))
+    wprops.push(.MessageExpiryInterval(120u32))
+    wprops.push(.ContentType("application/json"))
+    wprops.push(.ResponseTopic("replies/client-5"))
+    wprops.push(.CorrelationData([0xCAu8, 0xFEu8]))
+    wprops.push_user_property("cause", "lwt")
+
+    let conn5: MqttPacket = .Connect(ConnectPacket {
+        version: .V5_0,
+        client_id: "client-5",
+        clean_start: false,
+        keep_alive: 45u16,
+        will: .Some(LastWill {
+            topic: "status/client-5",
+            payload: vec_of_bytes("{\"up\":false}"),
+            qos: .ExactlyOnce,
+            retain: true,
+            properties: wprops,
+        }),
+        username: .None,
+        password: .Some(vec_of_bytes("token-only-v5")),
+        properties: cprops,
+    })
+    let w_conn5: Vec<u8> = encode_mqtt_packet(conn5, .V5_0)?
+    assert decode_mqtt_packet_exact(w_conn5, .V5_0)? == conn5
+    let (dc5, dc5_len): (ConnectPacket, u64) = decode_connect_packet(w_conn5)?
+    assert dc5_len == w_conn5.len()
+    assert dc5.properties.session_expiry_interval() == .Some(3600u32)
+    assert dc5.properties.receive_maximum() == .Some(100u16)
+    assert dc5.properties.maximum_packet_size() == .Some(1_048_576u32)
+    assert dc5.properties.auth_method() == .Some("SCRAM-SHA-256")
+    assert dc5.properties.user_properties().len() == 2u64
+
+    // 2. CONNACK v5.0 with all server capability properties
+    let caprops: MqttProperties = MqttProperties.empty()
+    caprops.push(.SessionExpiryInterval(7200u32))
+    caprops.push(.ReceiveMaximum(64u16))
+    caprops.push(.MaximumQoS(1u8))
+    caprops.push(.RetainAvailable(true))
+    caprops.push(.MaximumPacketSize(65536u32))
+    caprops.push(.AssignedClientIdentifier("assigned-001"))
+    caprops.push(.TopicAliasMaximum(8u16))
+    caprops.push(.ReasonString("welcome"))
+    caprops.push(.WildcardSubscriptionAvailable(true))
+    caprops.push(.SubscriptionIdAvailable(true))
+    caprops.push(.SharedSubscriptionAvailable(true))
+    caprops.push(.ServerKeepAlive(30u16))
+    caprops.push(.ResponseInfo("resp/prefix"))
+    caprops.push(.ServerReference("broker2.example.net"))
+    caprops.push(.AuthMethod("SCRAM-SHA-256"))
+    caprops.push(.AuthData([0xAAu8, 0xBBu8]))
+    caprops.push_user_property("node", "b1")
+
+    let ca5: MqttPacket = .ConnAck(ConnAckPacket {
+        session_present: false,
+        reason_code: RC_SUCCESS,
+        properties: caprops,
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(ca5, .V5_0)?, .V5_0)? == ca5
+
+    // 3. PUBLISH v5.0 with multiple SubscriptionIdentifiers + multiple UserProperties + TopicAlias + empty topic!
+    let pprops: MqttProperties = MqttProperties.empty()
+    pprops.push(.PayloadFormatIndicator(1u8))
+    pprops.push(.MessageExpiryInterval(600u32))
+    pprops.push(.TopicAlias(3u16))
+    pprops.push(.ResponseTopic("rpc/reply/1"))
+    pprops.push(.CorrelationData([0x10u8, 0x20u8, 0x30u8]))
+    pprops.push(.SubscriptionIdentifier(42u32))
+    pprops.push(.SubscriptionIdentifier(16_384u32))
+    pprops.push(.ContentType("text/plain"))
+    pprops.push_user_property("trace-id", "abc")
+    pprops.push_user_property("trace-id", "def")
+
+    let pub5: MqttPacket = .Publish(PublishPacket {
+        dup: false,
+        qos: .AtLeastOnce,
+        retain: false,
+        topic: "", // Valid ONLY because TopicAlias(3) is present!
+        packet_id: .Some(500u16),
+        properties: pprops,
+        payload: vec_of_bytes("hello mqtt 5.0"),
+    })
+    let w_pub5: Vec<u8> = encode_mqtt_packet(pub5, .V5_0)?
+    let dec_pub5: MqttPacket = decode_mqtt_packet_exact(w_pub5, .V5_0)?
+    assert dec_pub5 == pub5
+    if dec_pub5 is .Publish(pp) {
+        assert pp.properties.topic_alias() == .Some(3u16)
+        assert pp.properties.subscription_identifiers() == [42u32, 16_384u32]
+        assert pp.properties.user_properties().len() == 2u64
+    } else {
+        assert false
+    }
+
+    // Empty topic WITHOUT TopicAlias MUST fail in v5.0
+    let bad_empty_topic: MqttPacket = .Publish(PublishPacket {
+        dup: false,
+        qos: .AtMostOnce,
+        retain: false,
+        topic: "",
+        packet_id: .None,
+        properties: MqttProperties.empty(),
+        payload: [],
+    })
+    assert (try encode_mqtt_packet(bad_empty_topic, .V5_0)) == .Err(.InvalidTopicName)
+
+    // 4-7. Compact vs medium vs full PUBACK / PUBREC / PUBREL / PUBCOMP in v5.0
+    let pa_compact: MqttPacket = .PubAck(PubAckPacket { packet_id: 1u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    let w_pa_compact: Vec<u8> = encode_mqtt_packet(pa_compact, .V5_0)?
+    // MUST omit reason code 0x00 and property length -> exactly 4 bytes!
+    assert w_pa_compact == [0x40u8, 0x02u8, 0x00u8, 0x01u8]
+    assert decode_mqtt_packet_exact(w_pa_compact, .V5_0)? == pa_compact
+
+    // Non-compact wire form (explicit 0x00 reason code + 0x00 property len) MUST also decode cleanly
+    let non_compact_pa: Vec<u8> = [0x40u8, 0x04u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8]
+    assert decode_mqtt_packet_exact(non_compact_pa, .V5_0)? == pa_compact
+
+    // Reason code != 0x00 without properties -> exactly 5 bytes (remaining_len = 3)
+    let pa_nomatch: MqttPacket = .PubAck(PubAckPacket { packet_id: 2u16, reason_code: RC_NO_MATCHING_SUBSCRIBERS, properties: MqttProperties.empty() })
+    let w_pa_nomatch: Vec<u8> = encode_mqtt_packet(pa_nomatch, .V5_0)?
+    assert w_pa_nomatch == [0x40u8, 0x03u8, 0x00u8, 0x02u8, 0x10u8]
+    assert decode_mqtt_packet_exact(w_pa_nomatch, .V5_0)? == pa_nomatch
+
+    // Full PUBREC/PUBREL/PUBCOMP with ReasonString & UserProperty
+    let ack_props: MqttProperties = MqttProperties.empty()
+    ack_props.push(.ReasonString("quota ok"))
+    ack_props.push_user_property("k", "v")
+    let pr5: MqttPacket = .PubRec(PubRecPacket { packet_id: 3u16, reason_code: RC_SUCCESS, properties: ack_props.clone() })
+    let pl5: MqttPacket = .PubRel(PubRelPacket { packet_id: 3u16, reason_code: RC_PACKET_IDENTIFIER_NOT_FOUND, properties: ack_props.clone() })
+    let pc5: MqttPacket = .PubComp(PubCompPacket { packet_id: 3u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    assert encode_mqtt_packet(pc5, .V5_0)? == [0x70u8, 0x02u8, 0x00u8, 0x03u8]
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pr5, .V5_0)?, .V5_0)? == pr5
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pl5, .V5_0)?, .V5_0)? == pl5
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(pc5, .V5_0)?, .V5_0)? == pc5
+
+    // 8-9. SUBSCRIBE & SUBACK v5.0 (with Shared Subscription, options, SubscriptionIdentifier)
+    let sprops: MqttProperties = MqttProperties.empty()
+    sprops.push(.SubscriptionIdentifier(2097152u32))
+    sprops.push_user_property("sub", "1")
+    let sub5: MqttPacket = .Subscribe(SubscribePacket {
+        packet_id: 77u16,
+        properties: sprops,
+        subscriptions: [
+            Subscription {
+                filter: "telemetry/+/cpu",
+                qos: .AtLeastOnce,
+                no_local: true,
+                retain_as_published: true,
+                retain_handling: .SendAtSubscribeIfNotExists,
+            },
+            Subscription {
+                filter: "$$share/workers/jobs/#",
+                qos: .ExactlyOnce,
+                no_local: false,
+                retain_as_published: false,
+                retain_handling: .DoNotSend,
+            },
+        ],
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(sub5, .V5_0)?, .V5_0)? == sub5
+
+    // Shared subscription with no_local == true MUST be rejected (§3.8.3.1 [MQTT-3.8.3-4])
+    let bad_shared_nl: MqttPacket = .Subscribe(SubscribePacket {
+        packet_id: 78u16,
+        properties: MqttProperties.empty(),
+        subscriptions: [
+            Subscription {
+                filter: "$$share/g/jobs/#",
+                qos: .AtLeastOnce,
+                no_local: true,
+                retain_as_published: false,
+                retain_handling: .SendAtSubscribe,
+            },
+        ],
+    })
+    assert (try encode_mqtt_packet(bad_shared_nl, .V5_0)).is_err()
+
+    let sa_props: MqttProperties = MqttProperties.empty()
+    sa_props.push(.ReasonString("granted"))
+    let suback5: MqttPacket = .SubAck(SubAckPacket {
+        packet_id: 77u16,
+        properties: sa_props,
+        reason_codes: [RC_GRANTED_QOS_1, RC_GRANTED_QOS_2, RC_SHARED_SUBSCRIPTIONS_NOT_SUPPORTED],
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(suback5, .V5_0)?, .V5_0)? == suback5
+
+    // 10-11. UNSUBSCRIBE & UNSUBACK v5.0
+    let uprops: MqttProperties = MqttProperties.empty()
+    uprops.push_user_property("req", "u1")
+    let unsub5: MqttPacket = .Unsubscribe(UnsubscribePacket {
+        packet_id: 79u16,
+        properties: uprops,
+        filters: ["telemetry/+/cpu", "$$share/workers/jobs/#"],
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(unsub5, .V5_0)?, .V5_0)? == unsub5
+
+    let ua_props: MqttProperties = MqttProperties.empty()
+    ua_props.push(.ReasonString("done"))
+    let unsuback5: MqttPacket = .UnsubAck(UnsubAckPacket {
+        packet_id: 79u16,
+        properties: ua_props,
+        reason_codes: [RC_SUCCESS, RC_NO_SUBSCRIPTION_EXISTED],
+    })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(unsuback5, .V5_0)?, .V5_0)? == unsuback5
+
+    // 12-13. PINGREQ & PINGRESP v5.0
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(.PingReq, .V5_0)?, .V5_0)? == .PingReq
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(.PingResp, .V5_0)?, .V5_0)? == .PingResp
+
+    // 14. DISCONNECT v5.0 (compact 2 bytes, reason-only 3 bytes, full with properties)
+    let d_norm: MqttPacket = .Disconnect(DisconnectPacket { reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    assert encode_mqtt_packet(d_norm, .V5_0)? == [0xE0u8, 0x00u8]
+    assert decode_mqtt_packet_exact([0xE0u8, 0x00u8], .V5_0)? == d_norm
+
+    let d_will: MqttPacket = .Disconnect(DisconnectPacket { reason_code: RC_DISCONNECT_WITH_WILL_MESSAGE, properties: MqttProperties.empty() })
+    assert encode_mqtt_packet(d_will, .V5_0)? == [0xE0u8, 0x01u8, 0x04u8]
+    assert decode_mqtt_packet_exact([0xE0u8, 0x01u8, 0x04u8], .V5_0)? == d_will
+
+    let dprops: MqttProperties = MqttProperties.empty()
+    dprops.push(.SessionExpiryInterval(0u32))
+    dprops.push(.ReasonString("shutting down"))
+    dprops.push(.ServerReference("backup.example.net"))
+    dprops.push_user_property("bye", "1")
+    let d_full: MqttPacket = .Disconnect(DisconnectPacket { reason_code: RC_SERVER_SHUTTING_DOWN, properties: dprops })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(d_full, .V5_0)?, .V5_0)? == d_full
+
+    // 15. AUTH v5.0 (compact 2 bytes, reason-only 3 bytes, full enhanced auth)
+    let a_ok: MqttPacket = .Auth(AuthPacket { reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+    assert encode_mqtt_packet(a_ok, .V5_0)? == [0xF0u8, 0x00u8]
+    assert decode_mqtt_packet_exact([0xF0u8, 0x00u8], .V5_0)? == a_ok
+
+    let aprops: MqttProperties = MqttProperties.empty()
+    aprops.push(.AuthMethod("OAUTH2"))
+    aprops.push(.AuthData(vec_of_bytes("challenge-response")))
+    aprops.push(.ReasonString("step 2"))
+    aprops.push_user_property("step", "2")
+    let a_cont: MqttPacket = .Auth(AuthPacket { reason_code: RC_CONTINUE_AUTHENTICATION, properties: aprops })
+    assert decode_mqtt_packet_exact(encode_mqtt_packet(a_cont, .V5_0)?, .V5_0)? == a_cont
+}
+
+test "mqtt v5.0 properties: all 27 identifiers roundtrip + duplicate/invariant/context rejection" {
+    // Roundtrip all 27 distinct property identifiers in one PropertyContext.Any block
+    let all27: MqttProperties = MqttProperties.empty()
+    all27.push(.PayloadFormatIndicator(1u8))
+    all27.push(.MessageExpiryInterval(300u32))
+    all27.push(.ContentType("application/octet-stream"))
+    all27.push(.ResponseTopic("rpc/resp"))
+    all27.push(.CorrelationData([0x01u8, 0x02u8]))
+    all27.push(.SubscriptionIdentifier(128u32))
+    all27.push(.SessionExpiryInterval(900u32))
+    all27.push(.AssignedClientIdentifier("srv-id-9"))
+    all27.push(.ServerKeepAlive(120u16))
+    all27.push(.AuthMethod("PLAIN"))
+    all27.push(.AuthData([0x00u8, 0x61u8]))
+    all27.push(.RequestProblemInfo(true))
+    all27.push(.WillDelayInterval(10u32))
+    all27.push(.RequestResponseInfo(false))
+    all27.push(.ResponseInfo("reply/"))
+    all27.push(.ServerReference("mqtt2.local"))
+    all27.push(.ReasonString("ok"))
+    all27.push(.ReceiveMaximum(32u16))
+    all27.push(.TopicAliasMaximum(10u16))
+    all27.push(.TopicAlias(4u16))
+    all27.push(.MaximumQoS(1u8))
+    all27.push(.RetainAvailable(false))
+    all27.push(.UserProperty { key: "k1", value: "v1" })
+    all27.push(.MaximumPacketSize(4096u32))
+    all27.push(.WildcardSubscriptionAvailable(true))
+    all27.push(.SubscriptionIdAvailable(true))
+    all27.push(.SharedSubscriptionAvailable(false))
+    assert all27.len() == 27u64
+
+    let wire: Vec<u8> = encode_properties(all27, .Any)?
+    let (dec, consumed): (MqttProperties, u64) = decode_properties_at(wire, 0u64, wire.len(), .Any)?
+    assert consumed == wire.len()
+    assert dec == all27
+
+    // Duplicate non-repeatable property rejected (on encode AND decode)
+    let dup_props: MqttProperties = MqttProperties.empty()
+    dup_props.push(.SessionExpiryInterval(10u32))
+    dup_props.push(.SessionExpiryInterval(20u32))
+    assert (try encode_properties(dup_props, .Connect)) == .Err(.DuplicateProperty { id: PROP_SESSION_EXPIRY_INTERVAL })
+
+    let dup_wire: Vec<u8> = [10u8, 0x11u8, 0u8, 0u8, 0u8, 1u8, 0x11u8, 0u8, 0u8, 0u8, 2u8]
+    assert (try decode_properties_at(dup_wire, 0u64, dup_wire.len(), .Connect)) == .Err(.DuplicateProperty { id: PROP_SESSION_EXPIRY_INTERVAL })
+
+    // SubscriptionIdentifier cannot repeat in SUBSCRIBE (only in PUBLISH!)
+    let dup_sub_id: MqttProperties = MqttProperties.empty()
+    dup_sub_id.push(.SubscriptionIdentifier(1u32))
+    dup_sub_id.push(.SubscriptionIdentifier(2u32))
+    assert (try encode_properties(dup_sub_id, .Subscribe)) == .Err(.DuplicateProperty { id: PROP_SUBSCRIPTION_IDENTIFIER })
+    assert (try encode_properties(dup_sub_id, .Publish)).is_ok()
+
+    // Value invariants
+    let z_rm: MqttProperties = MqttProperties.empty()
+    z_rm.push(.ReceiveMaximum(0u16))
+    assert (try encode_properties(z_rm, .Connect)) == .Err(.InvalidPropertyValue { id: PROP_RECEIVE_MAXIMUM })
+
+    let z_ta: MqttProperties = MqttProperties.empty()
+    z_ta.push(.TopicAlias(0u16))
+    assert (try encode_properties(z_ta, .Publish)) == .Err(.InvalidPropertyValue { id: PROP_TOPIC_ALIAS })
+
+    let z_mps: MqttProperties = MqttProperties.empty()
+    z_mps.push(.MaximumPacketSize(0u32))
+    assert (try encode_properties(z_mps, .Connect)) == .Err(.InvalidPropertyValue { id: PROP_MAXIMUM_PACKET_SIZE })
+
+    let z_sid: MqttProperties = MqttProperties.empty()
+    z_sid.push(.SubscriptionIdentifier(0u32))
+    assert (try encode_properties(z_sid, .Subscribe)) == .Err(.InvalidPropertyValue { id: PROP_SUBSCRIPTION_IDENTIFIER })
+
+    let bad_mqos: MqttProperties = MqttProperties.empty()
+    bad_mqos.push(.MaximumQoS(2u8))
+    assert (try encode_properties(bad_mqos, .ConnAck)) == .Err(.InvalidPropertyValue { id: PROP_MAXIMUM_QOS })
+
+    let bad_pfi: MqttProperties = MqttProperties.empty()
+    bad_pfi.push(.PayloadFormatIndicator(2u8))
+    assert (try encode_properties(bad_pfi, .Publish)) == .Err(.InvalidPropertyValue { id: PROP_PAYLOAD_FORMAT_INDICATOR })
+
+    let bad_rt: MqttProperties = MqttProperties.empty()
+    bad_rt.push(.ResponseTopic("reply/+/bad"))
+    assert (try encode_properties(bad_rt, .Publish)) == .Err(.InvalidPropertyValue { id: PROP_RESPONSE_TOPIC })
+
+    // AuthData without AuthMethod rejected
+    let orphan_ad: MqttProperties = MqttProperties.empty()
+    orphan_ad.push(.AuthData([0x01u8]))
+    assert (try encode_properties(orphan_ad, .Auth)) == .Err(.InvalidPropertyValue { id: PROP_AUTH_DATA })
+
+    // Disallowed property for context (e.g., WillDelayInterval inside CONNECT properties)
+    let wrong_ctx: MqttProperties = MqttProperties.empty()
+    wrong_ctx.push(.WillDelayInterval(5u32))
+    assert (try encode_properties(wrong_ctx, .Connect)) == .Err(.DisallowedProperty { id: PROP_WILL_DELAY_INTERVAL })
+
+    // Unknown property ID on wire
+    let unk_id: Vec<u8> = [2u8, 0x04u8, 0x00u8]
+    assert (try decode_properties_at(unk_id, 0u64, unk_id.len(), .Any)) == .Err(.UnknownPropertyId { id: 4u32 })
+}
+
+test "mqtt stream: multi-packet decoding with trailing incomplete bytes and NUL-in-UTF8 rejection" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_mqtt_packet_into(mut stream, .PingReq, .V5_0)?
+    encode_mqtt_packet_into(mut stream, .Publish(PublishPacket {
+        dup: false,
+        qos: .AtMostOnce,
+        retain: false,
+        topic: "a/b",
+        packet_id: .None,
+        properties: MqttProperties.empty(),
+        payload: [1u8, 2u8, 3u8],
+    }), .V5_0)?
+    let complete_len: u64 = stream.len()
+    // Append partial third packet (PUBACK missing final byte)
+    stream.push_bytes([0x40u8, 0x02u8, 0x00u8])
+
+    let (pkts, consumed): (Vec<MqttPacket>, u64) = decode_mqtt_stream(stream.view_of(), .V5_0)?
+    assert pkts.len() == 2u64
+    assert consumed == complete_len
+    assert pkts[0u64] == .PingReq
+
+    // Finish the partial packet and drain the remainder
+    stream.push_byte(0x2Au8)
+    let (rest, consumed2): (Vec<MqttPacket>, u64) = decode_mqtt_stream(stream.view_of()[consumed..stream.len()], .V5_0)?
+    assert rest.len() == 1u64
+    assert consumed2 == 4u64
+    assert rest[0u64] == .PubAck(PubAckPacket { packet_id: 42u16, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+
+    // Wire PUBLISH containing NUL byte inside topic name MUST fail with ForbiddenUtf8Char
+    let bad_utf8_pub: Vec<u8> = [0x30u8, 0x05u8, 0x00u8, 0x03u8, 0x61u8, 0x00u8, 0x62u8]
+    assert (try decode_mqtt_packet_exact(bad_utf8_pub, .V3_1_1)) == .Err(.ForbiddenUtf8Char { codepoint: 0u32, at: 5u64 })
+}
+
+test "mqtt edge cases: multi-byte Remaining Length payloads, malformed CONNECT/SUBSCRIBE/boundary safety" {
+    // 2-byte Remaining Length (300-byte payload) and 3-byte Remaining Length (17000-byte payload)
+    let pl300: Vec<u8> = Vec.filled<u8>(300u64, 0x5Au8)
+    let p300: MqttPacket = .Publish(PublishPacket {
+        dup: false,
+        qos: .AtLeastOnce,
+        retain: false,
+        topic: "bulk/300",
+        packet_id: .Some(300u16),
+        properties: MqttProperties.empty(),
+        payload: pl300,
+    })
+    let w300: Vec<u8> = encode_mqtt_packet(p300, .V5_0)?
+    let scan300: PacketScan = peek_mqtt_packet(w300)
+    assert scan300 is .Complete { header_len: 3u64, .. }
+    assert decode_mqtt_packet_exact(w300, .V5_0)? == p300
+
+    let pl17k: Vec<u8> = Vec.filled<u8>(17_000u64, 0xA5u8)
+    let p17k: MqttPacket = .Publish(PublishPacket {
+        dup: false,
+        qos: .AtMostOnce,
+        retain: false,
+        topic: "bulk/17k",
+        packet_id: .None,
+        properties: MqttProperties.empty(),
+        payload: pl17k,
+    })
+    let w17k: Vec<u8> = encode_mqtt_packet(p17k, .V3_1_1)?
+    let scan17k: PacketScan = peek_mqtt_packet(w17k)
+    assert scan17k is .Complete { header_len: 4u64, .. }
+    assert decode_mqtt_packet_exact(w17k, .V3_1_1)? == p17k
+
+    // Malformed CONNECT: reserved flag bit 0 set, bad protocol name, bad protocol level, truncated body
+    let bad_conn_flag: Vec<u8> = [
+        0x10u8, 0x0Cu8,
+        0x00u8, 0x04u8, 77u8, 81u8, 84u8, 84u8,
+        4u8, 0x01u8, 0x00u8, 0x3Cu8,
+        0x00u8, 0x00u8,
+    ]
+    assert (try decode_mqtt_packet_exact(bad_conn_flag, .V3_1_1)) == .Err(.InvalidConnectFlags { flags: 0x01u8 })
+
+    let bad_proto: Vec<u8> = [
+        0x10u8, 0x0Cu8,
+        0x00u8, 0x04u8, 77u8, 81u8, 73u8, 115u8,
+        4u8, 0x02u8, 0x00u8, 0x3Cu8,
+        0x00u8, 0x00u8,
+    ]
+    assert (try decode_mqtt_packet_exact(bad_proto, .V3_1_1)) == .Err(.InvalidProtocolName)
+
+    let bad_level: Vec<u8> = [
+        0x10u8, 0x0Cu8,
+        0x00u8, 0x04u8, 77u8, 81u8, 84u8, 84u8,
+        3u8, 0x02u8, 0x00u8, 0x3Cu8,
+        0x00u8, 0x00u8,
+    ]
+    assert (try decode_mqtt_packet_exact(bad_level, .V3_1_1)) == .Err(.UnsupportedProtocolVersion { level: 3u8 })
+
+    // Complete fixed header whose remaining_len is too short MUST report InvalidRemainingLength (not Incomplete!)
+    let short_conn: Vec<u8> = [0x10u8, 0x07u8, 0x00u8, 0x04u8, 77u8, 81u8, 84u8, 84u8, 4u8]
+    assert (try decode_mqtt_packet_exact(short_conn, .V3_1_1)) is .Err(.InvalidRemainingLength { .. })
+
+    // Packet 1 missing property length followed immediately by Packet 2 (PINGREQ) MUST NOT bleed into Packet 2
+    let bleed_buf: Vec<u8> = [
+        0x20u8, 0x02u8, 0x00u8, 0x00u8, // v5.0 CONNACK missing its required Properties Length byte!
+        0xC0u8, 0x00u8,                 // Packet 2: PINGREQ
+    ]
+    assert (try decode_mqtt_packet(bleed_buf, .V5_0)) == .Err(.PropertyLengthMismatch)
+
+    // PUBLISH QoS 1 with packet_id == 0 rejected
+    let zero_pid_pub: Vec<u8> = [0x32u8, 0x05u8, 0x00u8, 0x01u8, 0x61u8, 0x00u8, 0x00u8]
+    assert (try decode_mqtt_packet_exact(zero_pid_pub, .V3_1_1)) == .Err(.InvalidPacketId)
+
+    // SUBSCRIBE with retain_handling == 3 (0x30) rejected in v5.0
+    let bad_rh_sub: Vec<u8> = [0x82u8, 0x07u8, 0x00u8, 0x01u8, 0x00u8, 0x00u8, 0x01u8, 0x61u8, 0x30u8]
+    assert (try decode_mqtt_packet_exact(bad_rh_sub, .V5_0)) == .Err(.InvalidSubscriptionOptions { raw: 3u8 })
+
+    // Diagnostic helpers exercised
+    assert PacketType.Connect.name() == "CONNECT"
+    assert PacketType.Auth.name() == "AUTH"
+    assert RC_V3_NOT_AUTHORIZED.is_error(.V3_1_1, .ConnAck)
+    assert !RC_SUCCESS.is_error(.V3_1_1, .ConnAck)
+    assert RC_NOT_AUTHORIZED.is_error(.V5_0, .ConnAck)
+    assert !RC_CONTINUE_AUTHENTICATION.is_error(.V5_0, .Auth)
+    assert !MqttError.format(.Incomplete).is_empty()
+    assert !MqttError.format(.OverlongVarint { at: 2u64 }).is_empty()
+    assert !MqttError.format(.DuplicateProperty { id: 0x11u8 }).is_empty()
+}

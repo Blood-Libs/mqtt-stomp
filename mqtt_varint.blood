@@ -1,0 +1,500 @@
+/// OASIS MQTT v3.1.1 & v5.0 Variable Byte Integer (VBI) codec (§1.5.5),
+/// strict UTF-8 §1.5.4 validation, fixed-header flag verification (§2.1.3),
+/// and zero-allocation stream framing (`peek_mqtt_packet`).
+///
+/// `varint_encoded_len`, `decode_varint_at`, `validate_mqtt_utf8`,
+/// `validate_fixed_header_flags`, and `peek_mqtt_packet` execute with zero heap allocations
+/// (verified under `@budget(max_heap_allocs: 0)`).
+namespace mqtt_stomp
+
+/// Maximum value representable by an MQTT Variable Byte Integer (`0x0FFF_FFFF`).
+pub const MQTT_MAX_VARINT: u32 = 268_435_455u32
+
+/// Maximum byte length of an MQTT UTF-8 encoded string or binary data field (`u16::MAX`).
+pub const MQTT_MAX_STR_LEN: u64 = 65_535u64
+
+/// The 15 official OASIS MQTT v3.1.1 / v5.0 Control Packet Types (Table 2-1).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum PacketType {
+    /// `1` — Client request to connect to Server.
+    Connect,
+    /// `2` — Connect acknowledgment.
+    ConnAck,
+    /// `3` — Publish message.
+    Publish,
+    /// `4` — Publish acknowledgment (QoS 1 delivery part 1).
+    PubAck,
+    /// `5` — Publish received (QoS 2 delivery part 1).
+    PubRec,
+    /// `6` — Publish release (QoS 2 delivery part 2).
+    PubRel,
+    /// `7` — Publish complete (QoS 2 delivery part 3).
+    PubComp,
+    /// `8` — Subscribe request.
+    Subscribe,
+    /// `9` — Subscribe acknowledgment.
+    SubAck,
+    /// `10` — Unsubscribe request.
+    Unsubscribe,
+    /// `11` — Unsubscribe acknowledgment.
+    UnsubAck,
+    /// `12` — PING request.
+    PingReq,
+    /// `13` — PING response.
+    PingResp,
+    /// `14` — Disconnect notification.
+    Disconnect,
+    /// `15` — Authentication exchange (MQTT v5.0 only).
+    Auth,
+}
+
+/// Decode a 4-bit control packet type (`1..=15`), rejecting reserved `0` and values `> 15`.
+@inline
+pub fn PacketType.from_u8(raw: u8) -> PacketType fails { MqttError } {
+    match raw {
+        1u8 => .Connect,
+        2u8 => .ConnAck,
+        3u8 => .Publish,
+        4u8 => .PubAck,
+        5u8 => .PubRec,
+        6u8 => .PubRel,
+        7u8 => .PubComp,
+        8u8 => .Subscribe,
+        9u8 => .SubAck,
+        10u8 => .Unsubscribe,
+        11u8 => .UnsubAck,
+        12u8 => .PingReq,
+        13u8 => .PingResp,
+        14u8 => .Disconnect,
+        15u8 => .Auth,
+        _ => fail .InvalidPacketType { raw },
+    }
+}
+
+/// Encode a `PacketType` to its 4-bit MQTT wire identifier (`1..=15`).
+@inline
+pub fn PacketType.to_u8(pt: PacketType) -> u8 {
+    match pt {
+        .Connect => 1u8,
+        .ConnAck => 2u8,
+        .Publish => 3u8,
+        .PubAck => 4u8,
+        .PubRec => 5u8,
+        .PubRel => 6u8,
+        .PubComp => 7u8,
+        .Subscribe => 8u8,
+        .SubAck => 9u8,
+        .Unsubscribe => 10u8,
+        .UnsubAck => 11u8,
+        .PingReq => 12u8,
+        .PingResp => 13u8,
+        .Disconnect => 14u8,
+        .Auth => 15u8,
+    }
+}
+
+/// Canonical uppercase name of `pt` per OASIS MQTT Table 2-1.
+pub fn PacketType.name(pt: PacketType) -> str {
+    match pt {
+        .Connect => "CONNECT",
+        .ConnAck => "CONNACK",
+        .Publish => "PUBLISH",
+        .PubAck => "PUBACK",
+        .PubRec => "PUBREC",
+        .PubRel => "PUBREL",
+        .PubComp => "PUBCOMP",
+        .Subscribe => "SUBSCRIBE",
+        .SubAck => "SUBACK",
+        .Unsubscribe => "UNSUBSCRIBE",
+        .UnsubAck => "UNSUBACK",
+        .PingReq => "PINGREQ",
+        .PingResp => "PINGRESP",
+        .Disconnect => "DISCONNECT",
+        .Auth => "AUTH",
+    }
+}
+
+/// Validate the 4-bit fixed header flags for `pt` per OASIS MQTT §2.1.3 (Table 2-2) and §3.3.1.
+///
+/// - `PUBREL`, `SUBSCRIBE`, `UNSUBSCRIBE` MUST have flags `0b0010` (`2`).
+/// - `PUBLISH` forbids `QoS == 3` (`0b11`) and `DUP == 1` with `QoS == 0` (§3.3.1.1 [MQTT-3.3.1-2]).
+/// - All other control packets MUST have flags `0b0000` (`0`).
+@inline
+pub fn validate_fixed_header_flags(pt: PacketType, flags: u8) fails { MqttError } {
+    if flags > 0x0Fu8 {
+        fail .InvalidHeaderFlags { packet_type: pt.to_u8(), flags }
+    }
+    match pt {
+        .Publish => {
+            let qos_raw: u8 = (flags >> 1u8) & 0x03u8
+            let dup: bool = (flags & 0x08u8) != 0u8
+            if qos_raw == 3u8 || (qos_raw == 0u8 && dup) {
+                fail .InvalidHeaderFlags { packet_type: 3u8, flags }
+            }
+        },
+        .PubRel | .Subscribe | .Unsubscribe => {
+            if flags != 0x02u8 {
+                fail .InvalidHeaderFlags { packet_type: pt.to_u8(), flags }
+            }
+        },
+        _ => {
+            if flags != 0u8 {
+                fail .InvalidHeaderFlags { packet_type: pt.to_u8(), flags }
+            }
+        },
+    }
+}
+
+/// Return the encoded byte length (`1..=4`) of `value` as an MQTT Variable Byte Integer,
+/// failing `MqttError.VarintOutOfRange` if `value > 268_435_455`.
+@inline
+pub fn varint_encoded_len(value: u32) -> u64 fails { MqttError } {
+    if value <= 127u32 {
+        1u64
+    } else if value <= 16_383u32 {
+        2u64
+    } else if value <= 2_097_151u32 {
+        3u64
+    } else if value <= MQTT_MAX_VARINT {
+        4u64
+    } else {
+        fail .VarintOutOfRange { value }
+    }
+}
+
+/// Append an MQTT Variable Byte Integer (`0..=268_435_455`) to `out`.
+pub fn encode_varint_into(mut out: std.bytes.Bytes, value: u32) fails { MqttError } {
+    if value > MQTT_MAX_VARINT {
+        fail .VarintOutOfRange { value }
+    }
+    let x: u32 = value
+    loop {
+        let b: u8 = (x & 0x7Fu32).to_u8()
+        x = x >> 7u32
+        if x > 0u32 {
+            out.push_byte(b | 0x80u8)
+        } else {
+            out.push_byte(b)
+            break
+        }
+    }
+}
+
+/// Encode `value` (`0..=268_435_455`) as an MQTT Variable Byte Integer into a fresh `Vec<u8>`.
+pub fn encode_varint(value: u32) -> Vec<u8> fails { MqttError } {
+    let n: u64 = varint_encoded_len(value)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    encode_varint_into(mut out, value)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decode an MQTT Variable Byte Integer starting at `buf[pos]` without reading past `limit`,
+/// returning `(value, bytes_consumed)`.
+priv fn decode_varint_limit(buf: [u8], pos: u64, limit: u64) -> (u32, u64) fails { MqttError } {
+    let end: u64 = if limit < buf.len() { limit } else { buf.len() }
+    let val: u32 = 0u32
+    let shift: u32 = 0u32
+    let idx: u64 = 0u64
+    while idx < 4u64 {
+        let off: u64 = pos + idx
+        if off >= end {
+            fail .Incomplete
+        }
+        let b: u8 = buf[off]
+        let cont: bool = (b & 0x80u8) != 0u8
+        let digit: u32 = (b & 0x7Fu8).to_u32()
+        if idx > 0u64 && !cont && digit == 0u32 {
+            fail .OverlongVarint { at: off }
+        }
+        if idx == 3u64 && cont {
+            fail .MalformedVarint { at: off }
+        }
+        val = val | (digit << shift)
+        idx += 1u64
+        if !cont {
+            return (val, idx)
+        }
+        shift += 7u32
+    }
+    fail .MalformedVarint { at: pos + 3u64 }
+}
+
+/// Decode an MQTT Variable Byte Integer starting at `buf[pos]`, returning `(value, bytes_consumed)`.
+///
+/// Strictly enforces OASIS MQTT §1.5.5:
+/// - Rejects encodings longer than 4 bytes (`MalformedVarint`).
+/// - Rejects non-minimal / overlong encodings with a trailing `0x00` byte (`OverlongVarint`).
+/// - Returns `Incomplete` if `buf` runs out before the terminating byte.
+@inline
+pub fn decode_varint_at(buf: [u8], pos: u64) -> (u32, u64) fails { MqttError } {
+    decode_varint_limit(buf, pos, buf.len())?
+}
+
+/// Result of zero-allocation incremental MQTT packet scanning (`peek_mqtt_packet`).
+@derive(Copy, Eq, Show)
+pub enum PacketScan {
+    /// A complete MQTT wire packet occupies `buf[0..total_len]`.
+    Complete {
+        /// Decoded 4-bit control packet type (`1..=15`).
+        pub packet_type: PacketType,
+        /// Validated 4-bit fixed header flags (`0..=15`).
+        pub flags: u8,
+        /// Byte length of the fixed header (`1` byte type/flags + `1..=4` bytes remaining length).
+        pub header_len: u64,
+        /// Decoded Remaining Length in bytes (`0..=268_435_455`).
+        pub remaining_len: u64,
+        /// Total wire size of the packet (`header_len + remaining_len`).
+        pub total_len: u64,
+    },
+    /// More bytes are needed before the fixed header or complete payload is available.
+    Incomplete,
+    /// Fixed header, flags, varint, or framing constraint violated at the front of the stream.
+    Invalid(MqttError),
+}
+
+/// Incrementally peek the next MQTT v3.1.1 / v5.0 packet at the front of `buf` with zero heap allocations.
+///
+/// Validates the packet type nibble (`1..=15`), OASIS MQTT §2.1.3 / §3.3.1 fixed-header flags,
+/// non-overlong Variable Byte Integer Remaining Length (`0..=268_435_455`), and zero Remaining Length
+/// for `PINGREQ` / `PINGRESP`. Verified under `@budget(max_heap_allocs: 0)`.
+pub fn peek_mqtt_packet(buf: [u8]) -> PacketScan {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        return .Incomplete
+    }
+    let b0: u8 = buf[0u64]
+    let pt_raw: u8 = b0 >> 4u8
+    let flags: u8 = b0 & 0x0Fu8
+
+    let pt: PacketType = match try PacketType.from_u8(pt_raw) {
+        .Ok(p) => p,
+        .Err(e) => return .Invalid(e),
+    }
+
+    match try validate_fixed_header_flags(pt, flags) {
+        .Ok(_) => {},
+        .Err(e) => return .Invalid(e),
+    }
+
+    if n < 2u64 {
+        return .Incomplete
+    }
+
+    let (rem_u32, vbi_len): (u32, u64) = match try decode_varint_at(buf, 1u64) {
+        .Ok(pair) => pair,
+        .Err(.Incomplete) => return .Incomplete,
+        .Err(e) => return .Invalid(e),
+    }
+
+    let header_len: u64 = 1u64 + vbi_len
+    let remaining_len: u64 = rem_u32.to_u64()
+
+    // PINGREQ (12) and PINGRESP (13) MUST have Remaining Length == 0 in both MQTT v3.1.1 and v5.0.
+    if (pt is .PingReq | .PingResp) && remaining_len != 0u64 {
+        return .Invalid(.InvalidRemainingLength { expected: 0u64, found: remaining_len })
+    }
+
+    let total_len: u64 = header_len + remaining_len
+    if n < total_len {
+        return .Incomplete
+    }
+
+    .Complete {
+        packet_type: pt,
+        flags,
+        header_len,
+        remaining_len,
+        total_len,
+    }
+}
+
+/// Validate that `bytes[start..end]` is a strict OASIS MQTT §1.5.4 UTF-8 Encoded String.
+///
+/// Rejects:
+/// - Any malformed RFC 3629 UTF-8 sequence (overlong encodings, surrogates `U+D800..U+DFFF`, `> U+10FFFF`).
+/// - NUL (`U+0000`).
+/// - Control characters `U+0001..=U+001F` (C0) and `U+007F..=U+009F` (DEL & C1).
+/// - Unicode non-characters `U+FDD0..=U+FDEF` and `U+nFFFE` / `U+nFFFF` across all planes (including `U+FFFE` and `U+FFFF`).
+///
+/// Preserves `U+FEFF` (BOM) per MQTT §1.5.4. Executes with zero heap allocations.
+pub fn validate_mqtt_utf8_range(bytes: [u8], start: u64, end: u64) fails { MqttError } {
+    let i: u64 = start
+    while i < end {
+        let b0: u8 = bytes[i]
+        if b0 < 0x80u8 {
+            let cp: u32 = b0.to_u32()
+            if cp <= 0x1Fu32 || cp == 0x7Fu32 {
+                fail .ForbiddenUtf8Char { codepoint: cp, at: i }
+            }
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= end {
+                fail .InvalidUtf8 { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { at: i + 1u64 }
+            }
+            let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+            if cp >= 0x80u32 && cp <= 0x9Fu32 {
+                fail .ForbiddenUtf8Char { codepoint: cp, at: i }
+            }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= end {
+                fail .InvalidUtf8 { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { at: i + 1u64 }
+            }
+            if (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { at: i + 2u64 }
+            }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 {
+                fail .InvalidUtf8 { at: i }
+            }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 {
+                fail .InvalidUtf8 { at: i }
+            }
+            let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+                | ((b1 & 0x3Fu8).to_u32() << 6u32)
+                | (b2 & 0x3Fu8).to_u32()
+            if (cp >= 0xFDD0u32 && cp <= 0xFDEFu32) || cp == 0xFFFEu32 || cp == 0xFFFFu32 {
+                fail .ForbiddenUtf8Char { codepoint: cp, at: i }
+            }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= end {
+                fail .InvalidUtf8 { at: i }
+            }
+            let b1: u8 = bytes[i + 1u64]
+            let b2: u8 = bytes[i + 2u64]
+            let b3: u8 = bytes[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { at: i + 1u64 }
+            }
+            if (b2 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { at: i + 2u64 }
+            }
+            if (b3 & 0xC0u8) != 0x80u8 {
+                fail .InvalidUtf8 { at: i + 3u64 }
+            }
+            if b0 == 0xF0u8 && b1 < 0x90u8 {
+                fail .InvalidUtf8 { at: i }
+            }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 {
+                fail .InvalidUtf8 { at: i }
+            }
+            let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+                | ((b1 & 0x3Fu8).to_u32() << 12u32)
+                | ((b2 & 0x3Fu8).to_u32() << 6u32)
+                | (b3 & 0x3Fu8).to_u32()
+            let low16: u32 = cp & 0xFFFFu32
+            if low16 == 0xFFFEu32 || low16 == 0xFFFFu32 {
+                fail .ForbiddenUtf8Char { codepoint: cp, at: i }
+            }
+            i += 4u64
+        } else {
+            fail .InvalidUtf8 { at: i }
+        }
+    }
+}
+
+/// Return `true` iff `bytes` satisfies OASIS MQTT §1.5.4 UTF-8 string validation (<= 65535 bytes).
+/// Executes with zero heap allocations.
+@inline
+pub fn validate_mqtt_utf8(bytes: [u8]) -> bool {
+    if bytes.len() > MQTT_MAX_STR_LEN {
+        return false
+    }
+    match try validate_mqtt_utf8_range(bytes, 0u64, bytes.len()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+/// Read a big-endian `u16` at `buf[pos..pos + 2]`, checking `limit`.
+@inline
+priv fn read_u16_be(buf: [u8], pos: u64, limit: u64) -> u16 fails { MqttError } {
+    if pos + 2u64 > limit {
+        fail .InvalidRemainingLength { expected: pos + 2u64, found: limit }
+    }
+    (buf[pos].to_u16() << 8u16) | buf[pos + 1u64].to_u16()
+}
+
+/// Read a big-endian `u32` at `buf[pos..pos + 4]`, checking `limit`.
+@inline
+priv fn read_u32_be(buf: [u8], pos: u64, limit: u64) -> u32 fails { MqttError } {
+    if pos + 4u64 > limit {
+        fail .InvalidRemainingLength { expected: pos + 4u64, found: limit }
+    }
+    (buf[pos].to_u32() << 24u32)
+        | (buf[pos + 1u64].to_u32() << 16u32)
+        | (buf[pos + 2u64].to_u32() << 8u32)
+        | buf[pos + 3u64].to_u32()
+}
+
+/// Read a 2-byte length-prefixed MQTT UTF-8 encoded string starting at `buf[pos]`,
+/// strictly validating MQTT §1.5.4 rules, returning `(string, next_pos)`.
+priv fn read_mqtt_str(buf: [u8], pos: u64, limit: u64) -> (str, u64) fails { MqttError } {
+    let slen: u64 = read_u16_be(buf, pos, limit)?.to_u64()
+    let start: u64 = pos + 2u64
+    let end: u64 = start + slen
+    if end > limit {
+        fail .InvalidRemainingLength { expected: end, found: limit }
+    }
+    validate_mqtt_utf8_range(buf, start, end)?
+    let s: str = std.text.from_utf8_slice(buf[start..end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+    }
+    (s, end)
+}
+
+/// Read a 2-byte length-prefixed MQTT Binary Data field starting at `buf[pos]`,
+/// returning `(bytes, next_pos)`.
+priv fn read_mqtt_binary(buf: [u8], pos: u64, limit: u64) -> (Vec<u8>, u64) fails { MqttError } {
+    let blen: u64 = read_u16_be(buf, pos, limit)?.to_u64()
+    let start: u64 = pos + 2u64
+    let end: u64 = start + blen
+    if end > limit {
+        fail .InvalidRemainingLength { expected: end, found: limit }
+    }
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen)
+    b.push_bytes(buf[start..end])
+    (std.bytes.Bytes.into_vec(move b), end)
+}
+
+/// Encode a 2-byte length-prefixed MQTT §1.5.4 UTF-8 string into `out`.
+priv fn write_mqtt_str(mut out: std.bytes.Bytes, s: str) fails { MqttError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n > MQTT_MAX_STR_LEN {
+        fail .StringTooLong { len: n }
+    }
+    validate_mqtt_utf8_range(bytes, 0u64, n)?
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(bytes)
+}
+
+/// Encode a 2-byte length-prefixed MQTT Binary Data field into `out`.
+priv fn write_mqtt_binary(mut out: std.bytes.Bytes, data: [u8]) fails { MqttError } {
+    let n: u64 = data.len()
+    if n > MQTT_MAX_STR_LEN {
+        fail .BinaryDataTooLong { len: n }
+    }
+    out.push_u16_be(n.to_u16())
+    out.push_bytes(data)
+}
+
+/// Validate a string for MQTT §1.5.4 encoding without writing bytes, returning its wire length (`2 + bytes.len()`).
+priv fn mqtt_str_wire_len(s: str) -> u64 fails { MqttError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n > MQTT_MAX_STR_LEN {
+        fail .StringTooLong { len: n }
+    }
+    validate_mqtt_utf8_range(bytes, 0u64, n)?
+    2u64 + n
+}

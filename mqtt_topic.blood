@@ -1,0 +1,268 @@
+/// Zero-allocation OASIS MQTT v3.1.1 / v5.0 Topic Name & Topic Filter validator
+/// and wildcard matcher (§4.7) with MQTT 5.0 Shared Subscriptions (`$share/{ShareName}/{filter}`, §4.8.2).
+///
+/// `is_valid_topic_name`, `is_valid_topic_filter`, `is_shared_subscription`,
+/// `split_shared_subscription`, and `topic_matches` execute strictly over borrowed bytes
+/// with zero heap allocations (verified under `@budget(max_heap_allocs: 0)`).
+namespace mqtt_stomp
+
+/// Byte offsets of a parsed MQTT 5.0 Shared Subscription (`$share/{ShareName}/{filter}`).
+@derive(Copy, Eq, Show)
+pub struct SharedSubscriptionSpan {
+    /// Start byte offset of `{ShareName}` (always `7`, right after `"$share/"`).
+    pub share_start: u64,
+    /// Exclusive end byte offset of `{ShareName}`.
+    pub share_end: u64,
+    /// Start byte offset of the underlying `{filter}` (immediately after the second `'/'`).
+    pub filter_start: u64,
+    /// Exclusive end byte offset of the underlying `{filter}`.
+    pub filter_end: u64,
+}
+
+/// Check whether `bytes[0..len]` begins with the 7-byte MQTT 5.0 shared prefix `"$share/"`.
+@inline
+priv fn starts_with_share_prefix(bytes: [u8]) -> bool {
+    bytes.len() >= 7u64
+        && bytes[0u64] == 36u8   // '$'
+        && bytes[1u64] == 115u8  // 's'
+        && bytes[2u64] == 104u8  // 'h'
+        && bytes[3u64] == 97u8   // 'a'
+        && bytes[4u64] == 114u8  // 'r'
+        && bytes[5u64] == 101u8  // 'e'
+        && bytes[6u64] == 47u8   // '/'
+}
+
+/// Validate a non-shared MQTT Topic Filter over `bytes[start..end]` (after UTF-8 and total-length checks).
+priv fn is_valid_raw_filter_range(bytes: [u8], start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    for i in start..end {
+        let b: u8 = bytes[i]
+        if b == 35u8 {
+            // '#' MUST be the very last character and either alone or preceded by '/'
+            if i + 1u64 != end {
+                return false
+            }
+            if i > start && bytes[i - 1u64] != 47u8 {
+                return false
+            }
+        } else if b == 43u8 {
+            // '+' MUST occupy an entire level: bounded by start/'/' on left and end/'/' on right
+            if i > start && bytes[i - 1u64] != 47u8 {
+                return false
+            }
+            if i + 1u64 < end && bytes[i + 1u64] != 47u8 {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Parse the byte offsets of an MQTT 5.0 Shared Subscription `$share/{ShareName}/{filter}`
+/// without allocating. Returns `.None` if `filter` is not a valid shared subscription.
+pub fn split_shared_subscription(filter: str) -> Option<SharedSubscriptionSpan> {
+    let bytes: [u8] = filter
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > MQTT_MAX_STR_LEN || !starts_with_share_prefix(bytes) {
+        return .None
+    }
+    if !validate_mqtt_utf8(bytes) {
+        return .None
+    }
+    // Locate the '/' terminating {ShareName}; {ShareName} must be >= 1 byte and contain no '+', '#', '/'
+    let slash: u64 = 7u64
+    while slash < n && bytes[slash] != 47u8 {
+        let b: u8 = bytes[slash]
+        if b == 43u8 || b == 35u8 {
+            return .None
+        }
+        slash += 1u64
+    }
+    // Must have non-empty ShareName, a separating '/', and a non-empty valid underlying filter
+    if slash == 7u64 || slash + 1u64 >= n {
+        return .None
+    }
+    let filter_start: u64 = slash + 1u64
+    if !is_valid_raw_filter_range(bytes, filter_start, n) {
+        return .None
+    }
+    .Some(SharedSubscriptionSpan {
+        share_start: 7u64,
+        share_end: slash,
+        filter_start,
+        filter_end: n,
+    })
+}
+
+/// Return `true` iff `filter` is a syntactically valid MQTT 5.0 Shared Subscription
+/// (`$share/{ShareName}/{filter}`). Executes with zero heap allocations.
+@inline
+pub fn is_shared_subscription(filter: str) -> bool {
+    split_shared_subscription(filter).is_some()
+}
+
+/// Return `true` iff `topic` is a valid OASIS MQTT Topic Name (§4.7.3):
+/// non-empty, `<= 65535` bytes, valid MQTT §1.5.4 UTF-8, and contains neither `'+'` nor `'#'`.
+///
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_topic_name(topic: str) -> bool {
+    let bytes: [u8] = topic
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > MQTT_MAX_STR_LEN {
+        return false
+    }
+    if !validate_mqtt_utf8(bytes) {
+        return false
+    }
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b == 43u8 || b == 35u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Return `true` iff `filter` is a valid OASIS MQTT Topic Filter (§4.7.1 / §4.8.2):
+/// non-empty, `<= 65535` bytes, valid MQTT §1.5.4 UTF-8, with valid `+` / `#` wildcard placement
+/// and valid MQTT 5.0 `$share/{ShareName}/{filter}` shared subscription structure when prefixed by `"$share/"`.
+///
+/// Verified under `@budget(max_heap_allocs: 0)`.
+pub fn is_valid_topic_filter(filter: str) -> bool {
+    let bytes: [u8] = filter
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > MQTT_MAX_STR_LEN {
+        return false
+    }
+    if !validate_mqtt_utf8(bytes) {
+        return false
+    }
+    if starts_with_share_prefix(bytes) {
+        // Must conform strictly to $share/{ShareName}/{filter}
+        let slash: u64 = 7u64
+        while slash < n && bytes[slash] != 47u8 {
+            let b: u8 = bytes[slash]
+            if b == 43u8 || b == 35u8 {
+                return false
+            }
+            slash += 1u64
+        }
+        if slash == 7u64 || slash + 1u64 >= n {
+            return false
+        }
+        return is_valid_raw_filter_range(bytes, slash + 1u64, n)
+    }
+    is_valid_raw_filter_range(bytes, 0u64, n)
+}
+
+/// Return `true` iff `bytes_a[a_start..a_end]` equals `bytes_b[b_start..b_end]` byte-for-byte.
+@inline
+priv fn slices_equal_range(a: [u8], a_start: u64, a_end: u64, b: [u8], b_start: u64, b_end: u64) -> bool {
+    let la: u64 = a_end - a_start
+    let lb: u64 = b_end - b_start
+    if la != lb {
+        return false
+    }
+    for i in 0u64..la {
+        if a[a_start + i] != b[b_start + i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Match an MQTT Topic Name against an MQTT Topic Filter according to OASIS MQTT 5.0 §4.7 & §4.8.2.
+///
+/// Handles:
+/// - Multi-level wildcard `#` (including parent-level match: `sport/tennis/player1/#` matches `sport/tennis/player1`).
+/// - Single-level wildcard `+` (including empty levels: `+/+` and `/+` match `/`, `sport/+` matches `sport/` but NOT `sport`).
+/// - System `$`-topic rule (§4.7.2 [MQTT-4.7.2-1]): filters starting with `#` or `+` NEVER match topics starting with `$`,
+///   while `$SYS/#` and `$SYS/monitor/+` match `$SYS/monitor/Clients`.
+/// - MQTT 5.0 Shared Subscriptions (`$share/{ShareName}/{filter}`): unwraps the share prefix and matches `{filter}`.
+/// - Invalid filters or invalid topic names always return `false`.
+///
+/// Executes strictly with zero heap allocations (verified under `@budget(max_heap_allocs: 0)`).
+pub fn topic_matches(filter: str, topic: str) -> bool {
+    if !is_valid_topic_filter(filter) || !is_valid_topic_name(topic) {
+        return false
+    }
+
+    let fb: [u8] = filter
+    let tb: [u8] = topic
+    let flen: u64 = fb.len()
+    let tlen: u64 = tb.len()
+
+    // Unwrap $share/{ShareName}/ if present (already validated by is_valid_topic_filter)
+    let fstart: u64 = 0u64
+    if starts_with_share_prefix(fb) {
+        let slash: u64 = 7u64
+        while slash < flen && fb[slash] != 47u8 {
+            slash += 1u64
+        }
+        fstart = slash + 1u64
+    }
+
+    // OASIS MQTT §4.7.2: wildcards at position 0 MUST NOT match topics starting with '$'
+    if tb[0u64] == 36u8 && (fb[fstart] == 35u8 || fb[fstart] == 43u8) {
+        return false
+    }
+
+    let f_pos: u64 = fstart
+    let t_pos: u64 = 0u64
+    let f_done: bool = false
+    let t_done: bool = false
+
+    loop {
+        if f_done && t_done {
+            return true
+        }
+        if f_done {
+            return false
+        }
+
+        // Extract current filter level [f_pos..fe)
+        let fe: u64 = f_pos
+        while fe < flen && fb[fe] != 47u8 {
+            fe += 1u64
+        }
+        let fl_len: u64 = fe - f_pos
+
+        // '#' matches zero or more remaining topic levels (including parent level when t_done == true)
+        if fl_len == 1u64 && fb[f_pos] == 35u8 {
+            return true
+        }
+
+        // Non-'#' filter level requires a remaining topic level
+        if t_done {
+            return false
+        }
+
+        // Extract current topic level [t_pos..te)
+        let te: u64 = t_pos
+        while te < tlen && tb[te] != 47u8 {
+            te += 1u64
+        }
+
+        // Compare levels ('+' matches any single level, including empty)
+        let is_plus: bool = fl_len == 1u64 && fb[f_pos] == 43u8
+        if !is_plus && !slices_equal_range(fb, f_pos, fe, tb, t_pos, te) {
+            return false
+        }
+
+        if fe == flen {
+            f_done = true
+            f_pos = flen
+        } else {
+            f_pos = fe + 1u64
+        }
+
+        if te == tlen {
+            t_done = true
+            t_pos = tlen
+        } else {
+            t_pos = te + 1u64
+        }
+    }
+}

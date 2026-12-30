@@ -1,0 +1,244 @@
+/// Comprehensive unit tests for STOMP Protocol Specification Version 1.2:
+/// all 15 commands (11 client + 4 server), exact header escaping (`\r`, `\n`, `\c`, `\\`),
+/// `CONNECT`/`CONNECTED` no-escape caveat, NUL-safe binary payloads via `content-length`,
+/// repeated headers, LF & CRLF line endings, heart-beat EOLs, and incremental stream slicing.
+namespace mqtt_stomp
+
+priv fn stomp_vec(s: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "stomp 1.2: all 15 official commands (11 client + 4 server) roundtrip and classification" {
+    let client_cmds: Vec<StompCommand> = [
+        .Connect,
+        .Stomp,
+        .Send,
+        .Subscribe,
+        .Unsubscribe,
+        .Begin,
+        .Commit,
+        .Abort,
+        .Ack,
+        .Nack,
+        .Disconnect,
+    ]
+    let server_cmds: Vec<StompCommand> = [
+        .Connected,
+        .Message,
+        .Receipt,
+        .Error,
+    ]
+
+    for cmd in client_cmds {
+        assert cmd.is_client()
+        assert !cmd.is_server()
+        assert StompCommand.from_bytes(cmd.as_str())? == cmd
+        let f: StompFrame = StompFrame.new(cmd)
+        f.push_header("id", "1")
+        let wire: Vec<u8> = encode_stomp_frame(f)?
+        assert parse_stomp_frame_exact(wire)? == f
+    }
+
+    for cmd in server_cmds {
+        assert cmd.is_server()
+        assert !cmd.is_client()
+        assert StompCommand.from_bytes(cmd.as_str())? == cmd
+        let f: StompFrame = StompFrame.new(cmd)
+        f.push_header("version", "1.2")
+        let wire: Vec<u8> = encode_stomp_frame(f)?
+        assert parse_stomp_frame_exact(wire)? == f
+    }
+
+    assert (try StompCommand.from_bytes("BOGUS")) == .Err(.UnknownCommand)
+}
+
+test "stomp 1.2: header escaping (\\r, \\n, \\c, \\\\) vs CONNECT/CONNECTED no-escape caveat" {
+    // 1. SEND frame escapes \r, \n, :, \ in both header keys and header values
+    let send_f: StompFrame = StompFrame.new(.Send)
+    send_f.push_header("destination", "/queue/orders:v2")
+    send_f.push_header("x:custom\\key", "line1\nline2\r\npath\\to\\file:99")
+    send_f.body = stomp_vec("payload text")
+
+    let wire: Vec<u8> = encode_stomp_frame(send_f)?
+    let wire_str: str = std.text.from_utf8_slice(wire[0u64..wire.len() - 1u64])?
+    assert wire_str.contains("destination:/queue/orders\\cv2\n")
+    assert wire_str.contains("x\\ccustom\\\\key:line1\\nline2\\r\\npath\\\\to\\\\file\\c99\n")
+
+    let decoded: StompFrame = parse_stomp_frame_exact(wire)?
+    assert decoded == send_f
+    assert decoded.header("destination") == .Some("/queue/orders:v2")
+    assert decoded.header("x:custom\\key") == .Some("line1\nline2\r\npath\\to\\file:99")
+
+    // 2. CONNECT and CONNECTED MUST NOT escape or unescape headers (STOMP 1.2 backward-compat caveat!)
+    let conn_raw: [u8] = "CONNECT\naccept-version:1.2\nhost:stomp.example.com\nlogin:corp\\user\npasscode:a:b\\c\\n\\\\d\n\n\0"
+    let conn_parsed: StompFrame = parse_stomp_frame_exact(conn_raw)?
+    assert conn_parsed.command == .Connect
+    assert conn_parsed.header("login") == .Some("corp\\user")
+    assert conn_parsed.header("passcode") == .Some("a:b\\c\\n\\\\d")
+    // Re-encoding preserves literal bytes without escaping
+    let conn_wire: Vec<u8> = encode_stomp_frame(conn_parsed)?
+    assert conn_wire == stomp_vec(conn_raw)
+
+    let conned_raw: [u8] = "CONNECTED\r\nversion:1.2\r\nserver:Apache/2.0:cluster\\1\r\nsession:id:42\\c7\r\n\r\n\0"
+    let conned_parsed: StompFrame = parse_stomp_frame_exact(conned_raw)?
+    assert conned_parsed.command == .Connected
+    assert conned_parsed.header("server") == .Some("Apache/2.0:cluster\\1")
+    assert conned_parsed.header("session") == .Some("id:42\\c7")
+
+    // 3. Invalid escape sequences and unescaped ':' in non-CONNECT/CONNECTED frames MUST fail
+    let bad_esc: [u8] = "SEND\ndestination:/q\nx:bad\\tval\n\n\0"
+    let bad_trail_bs: [u8] = "SEND\ndestination:/q\nx:bad\\\n\n\0"
+    let bad_colon: [u8] = "SEND\ndestination:/q:1\n\n\0"
+    assert (try parse_stomp_frame(bad_esc)) == .Err(.InvalidHeaderEscape { at: 25u64 })
+    assert (try parse_stomp_frame(bad_trail_bs)) == .Err(.InvalidHeaderEscape { at: 25u64 })
+    assert (try parse_stomp_frame(bad_colon)) == .Err(.InvalidHeader { at: 19u64 })
+}
+
+test "stomp 1.2: NUL-safe binary payload via content-length (auto and explicit) + repeated headers" {
+    // Binary body containing multiple embedded NUL (0x00) bytes and non-UTF8 bytes
+    let bin_body: Vec<u8> = [0x00u8, 0x01u8, 0x00u8, 0xFFu8, 0xFEu8, 0x00u8, 0x42u8, 0x00u8]
+    let f: StompFrame = StompFrame.new(.Message)
+    f.push_header("destination", "/topic/bin")
+    f.push_header("message-id", "msg-1")
+    f.push_header("subscription", "sub-0")
+    f.body = bin_body.clone()
+
+    // encode_stomp_frame MUST emit content-length automatically because body contains NUL!
+    let wire: Vec<u8> = encode_stomp_frame(f)?
+    let parsed: StompFrame = parse_stomp_frame_exact(wire)?
+    assert parsed.command == .Message
+    assert parsed.body == bin_body
+    assert parsed.header("content-length") == .Some("8")
+
+    // Explicit always_content_length=true emits content-length even without NUL
+    let txt_f: StompFrame = StompFrame.new(.Send)
+    txt_f.push_header("destination", "/queue/a")
+    txt_f.body = stomp_vec("hello")
+    let wire_cl: Vec<u8> = encode_stomp_frame_with_content_length(txt_f, true)?
+    let parsed_cl: StompFrame = parse_stomp_frame_exact(wire_cl)?
+    assert parsed_cl.header("content-length") == .Some("5")
+    assert parsed_cl.body == stomp_vec("hello")
+
+    // Repeated headers: ALL entries preserved, FIRST header wins on .header() AND for content-length!
+    let rep_raw: [u8] = "MESSAGE\ndestination:/q\ncontent-length:4\ncontent-length:999\nx-tag:first\nx-tag:second\n\na\0b\0\0"
+    let rep_parsed: StompFrame = parse_stomp_frame_exact(rep_raw)?
+    assert rep_parsed.header("x-tag") == .Some("first")
+    assert rep_parsed.headers_all("x-tag") == ["first", "second"]
+    assert rep_parsed.body == [97u8, 0u8, 98u8, 0u8]
+
+    // Content-length mismatch on encode rejected
+    let bad_cl_frame: StompFrame = StompFrame.new(.Send)
+    bad_cl_frame.push_header("content-length", "10")
+    bad_cl_frame.body = stomp_vec("hi")
+    assert (try encode_stomp_frame(bad_cl_frame)) == .Err(.ContentLengthMismatch { declared: 10u64, actual: 2u64 })
+
+    // Missing NUL terminator after content-length body rejected
+    let bad_nul: [u8] = "SEND\ncontent-length:3\n\nabcX"
+    assert (try parse_stomp_frame(bad_nul)) == .Err(.MissingNullTerminator { at: 26u64 })
+}
+
+test "stomp 1.2: heart-beats (LF & CRLF), multi-frame stream with byte-by-byte partial cuts, and error paths" {
+    let stream: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Leading LF and CRLF heart-beats
+    stream.push_bytes("\n\r\n")
+    // Frame 1: SEND with binary NUL body
+    let f1: StompFrame = StompFrame.new(.Send)
+    f1.push_header("destination", "/q/1")
+    f1.body = [0x00u8, 0x7Fu8, 0x00u8]
+    encode_stomp_frame_into(mut stream, f1, false)?
+    // Inter-frame heart-beat
+    stream.push_bytes("\r\n")
+    // Frame 2: RECEIPT (CRLF encoded manually)
+    stream.push_bytes("RECEIPT\r\nreceipt-id:r-42\r\n\r\n\0")
+    let complete_end: u64 = stream.len()
+    // Trailing partial frame
+    stream.push_bytes("ERROR\nmessage:oops\n\npartial")
+
+    let (events, consumed): (Vec<StompStreamEvent>, u64) = parse_stomp_stream(stream.view_of())?
+    assert consumed == complete_end
+    assert events.len() == 5u64
+    assert events[0u64] == .Heartbeat
+    assert events[1u64] == .Heartbeat
+    assert events[3u64] == .Heartbeat
+    if events[2u64] is .Frame(df1) {
+        assert df1.command == .Send
+        assert df1.body == [0x00u8, 0x7Fu8, 0x00u8]
+    } else {
+        assert false
+    }
+    if events[4u64] is .Frame(df2) {
+        assert df2.command == .Receipt
+        assert df2.header("receipt-id") == .Some("r-42")
+    } else {
+        assert false
+    }
+
+    // Complete the trailing ERROR frame and parse the tail
+    stream.push_byte(0u8)
+    let (tail_events, tail_consumed): (Vec<StompStreamEvent>, u64) =
+        parse_stomp_stream(stream.view_of()[consumed..stream.len()])?
+    assert tail_events.len() == 1u64
+    assert tail_consumed == stream.len() - consumed
+
+    // Error paths: empty, bare CR, body on SUBSCRIBE, trailing garbage in exact mode
+    let empty_buf: Vec<u8> = []
+    assert (try parse_stomp_frame(empty_buf)) == .Err(.Empty)
+    assert next_stomp_frame("\rX") == .Invalid(.InvalidEol { at: 0u64 })
+    assert next_stomp_frame("SEND\rX") == .Invalid(.InvalidEol { at: 4u64 })
+    assert next_stomp_frame("SUBSCRIBE\nid:1\n\nnot-allowed\0") == .Invalid(.UnexpectedBody)
+    assert (try parse_stomp_frame_exact("RECEIPT\nreceipt-id:1\n\n\0\n\r\n")).is_ok()
+    assert (try parse_stomp_frame_exact("RECEIPT\nreceipt-id:1\n\n\0EXTRA")) == .Err(.TrailingBytes { at: 23u64 })
+}
+
+test "stomp 1.2: UTF-8 headers, invalid UTF-8/content-length/headers, CRLF partial cuts, and error formatting" {
+    // Multi-byte UTF-8 headers with escapes + binary non-UTF8 body containing NUL
+    let f: StompFrame = StompFrame.new(.Send)
+    f.push_header("destination", "/topic/são-paulo")
+    f.push_header("x-label", "ação:café\\1\n2")
+    f.body = [0xFFu8, 0x00u8, 0xFEu8, 0x80u8, 0x00u8]
+    let wire: Vec<u8> = encode_stomp_frame(f)?
+    let dec: StompFrame = parse_stomp_frame_exact(wire)?
+    assert dec.header("destination") == .Some("/topic/são-paulo")
+    assert dec.header("x-label") == .Some("ação:café\\1\n2")
+    assert dec.body == [0xFFu8, 0x00u8, 0xFEu8, 0x80u8, 0x00u8]
+
+    // Invalid UTF-8 inside header MUST fail with InvalidUtf8
+    let bad_utf8_hdr: Vec<u8> = [
+        83u8, 69u8, 78u8, 68u8, 10u8, // "SEND\n"
+        107u8, 58u8, 0xFFu8, 10u8,    // "k:\xFF\n"
+        10u8, 0u8,                     // "\n\0"
+    ]
+    assert (try parse_stomp_frame(bad_utf8_hdr)) == .Err(.InvalidUtf8 { at: 7u64 })
+
+    // Invalid headers: missing colon, empty key, invalid content-length
+    assert (try parse_stomp_frame("SEND\nnocolon\n\n\0")) == .Err(.InvalidHeader { at: 5u64 })
+    assert (try parse_stomp_frame("SEND\n:emptykey\n\n\0")) == .Err(.InvalidHeader { at: 5u64 })
+    assert (try parse_stomp_frame("SEND\ncontent-length:abc\n\n\0")) == .Err(.InvalidContentLength { at: 20u64 })
+    assert (try parse_stomp_frame("SEND\ncontent-length:\n\n\0")) == .Err(.InvalidContentLength { at: 20u64 })
+    assert (try parse_stomp_frame("SEND\ncontent-length:999999999999\n\n\0")) == .Err(.InvalidContentLength { at: 28u64 })
+
+    // CONNECT/CONNECTED forbids CR/LF in header values and ':' in header keys on encode
+    let bad_conn: StompFrame = StompFrame.new(.Connect)
+    bad_conn.push_header("bad:key", "val")
+    assert (try encode_stomp_frame(bad_conn)) == .Err(.InvalidHeader { at: 3u64 })
+
+    let bad_conn2: StompFrame = StompFrame.new(.Connected)
+    bad_conn2.push_header("version", "1.2\n1.1")
+    assert (try encode_stomp_frame(bad_conn2)) == .Err(.InvalidHeader { at: 3u64 })
+
+    // Byte-by-byte slicing of CRLF STOMP frame with STOMP command and escapes
+    let crlf_frame: [u8] = "STOMP\r\naccept-version:1.2\r\nhost:my\\chost\r\n\r\n\0"
+    for cut in 0u64..crlf_frame.len() {
+        assert next_stomp_frame(crlf_frame[0u64..cut]) == .Incomplete
+    }
+    let st_parsed: StompFrame = parse_stomp_frame_exact(crlf_frame)?
+    assert st_parsed.command == .Stomp
+    assert st_parsed.header("host") == .Some("my:host")
+
+    // Error diagnostic formatting sanity
+    assert !StompError.format(.Empty).is_empty()
+    assert !StompError.format(.MissingNullTerminator { at: 10u64 }).is_empty()
+    assert !StompError.format(.ContentLengthMismatch { declared: 5u64, actual: 3u64 }).is_empty()
+}

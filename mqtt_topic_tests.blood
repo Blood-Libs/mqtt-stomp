@@ -1,0 +1,172 @@
+/// Exhaustive tests for OASIS MQTT v3.1.1 / v5.0 §4.7 Topic Name/Filter validation,
+/// wildcard matching (`+` and `#`), system `$`-topic rules (§4.7.2), and
+/// MQTT 5.0 Shared Subscriptions (`$share/{ShareName}/{filter}`, §4.8.2).
+namespace mqtt_stomp
+
+test "mqtt topic: OASIS §4.7.1.2 multi-level wildcard '#' official examples" {
+    // "sport/tennis/player1/#" matches parent level and all descendants
+    assert topic_matches("sport/tennis/player1/#", "sport/tennis/player1")
+    assert topic_matches("sport/tennis/player1/#", "sport/tennis/player1/")
+    assert topic_matches("sport/tennis/player1/#", "sport/tennis/player1/ranking")
+    assert topic_matches("sport/tennis/player1/#", "sport/tennis/player1/score/wimbledon")
+    assert !topic_matches("sport/tennis/player1/#", "sport/tennis")
+    assert !topic_matches("sport/tennis/player1/#", "sport/tennis/player10")
+    assert !topic_matches("sport/tennis/player1/#", "sport/tennis/player2/ranking")
+
+    // "#" matches every valid non-'$' topic
+    assert topic_matches("#", "a")
+    assert topic_matches("#", "/")
+    assert topic_matches("#", "/a/b/c")
+    assert topic_matches("#", "sport/tennis/player1")
+
+    // "/#" matches leading-slash topics only
+    assert topic_matches("/#", "/")
+    assert topic_matches("/#", "/finance")
+    assert topic_matches("/#", "/finance/stock/ibm")
+    assert !topic_matches("/#", "finance")
+    assert !topic_matches("/#", "finance/")
+
+    // "sport/tennis#" and "sport/tennis/#/ranking" are INVALID filters
+    assert !is_valid_topic_filter("sport/tennis#")
+    assert !is_valid_topic_filter("sport/tennis/#/ranking")
+    assert !is_valid_topic_filter("##")
+    assert !is_valid_topic_filter("#/")
+    assert !topic_matches("sport/tennis#", "sport/tennis")
+    assert !topic_matches("sport/tennis/#/ranking", "sport/tennis/player1/ranking")
+}
+
+test "mqtt topic: OASIS §4.7.1.3 single-level wildcard '+' official examples" {
+    // "sport/tennis/+" matches one level after "sport/tennis/", including empty trailing level
+    assert topic_matches("sport/tennis/+", "sport/tennis/player1")
+    assert topic_matches("sport/tennis/+", "sport/tennis/player2")
+    assert topic_matches("sport/tennis/+", "sport/tennis/")
+    assert !topic_matches("sport/tennis/+", "sport/tennis")
+    assert !topic_matches("sport/tennis/+", "sport/tennis/player1/ranking")
+
+    // Middle single-level wildcard including empty middle level
+    assert topic_matches("sport/+/player1", "sport/tennis/player1")
+    assert topic_matches("sport/+/player1", "sport//player1")
+    assert !topic_matches("sport/+/player1", "sport/player1")
+    assert !topic_matches("sport/+/player1", "sport/tennis/player1/")
+
+    // OASIS §4.7.1.3 classic leading-slash table:
+    // "+/+" matches "/finance" and "/"
+    assert topic_matches("+/+", "/finance")
+    assert topic_matches("+/+", "/")
+    assert topic_matches("+/+", "finance/")
+    assert topic_matches("+/+", "a/b")
+    assert !topic_matches("+/+", "finance")
+    assert !topic_matches("+/+", "/finance/")
+
+    // "/+" matches "/finance" and "/"
+    assert topic_matches("/+", "/finance")
+    assert topic_matches("/+", "/")
+    assert !topic_matches("/+", "finance")
+    assert !topic_matches("/+", "/finance/a")
+
+    // "+" does NOT match "/finance" or "/"
+    assert topic_matches("+", "finance")
+    assert !topic_matches("+", "/finance")
+    assert !topic_matches("+", "/")
+    assert !topic_matches("+", "finance/")
+
+    // Combined "+" and "#"
+    assert topic_matches("+/tennis/#", "sport/tennis")
+    assert topic_matches("+/tennis/#", "sport/tennis/player1/score")
+    assert topic_matches("+/tennis/#", "/tennis/player1")
+    assert !topic_matches("+/tennis/#", "sport/football/player1")
+
+    // Invalid "+" placements
+    assert !is_valid_topic_filter("sport+")
+    assert !is_valid_topic_filter("+sport")
+    assert !is_valid_topic_filter("sport/+player1")
+    assert !is_valid_topic_filter("sport/player1+")
+    assert !is_valid_topic_filter("++")
+    assert !topic_matches("sport+", "sport1")
+}
+
+test "mqtt topic: OASIS §4.7.2 system '$'-topics rule" {
+    // Wildcards at the start of a filter MUST NOT match topics starting with '$'
+    assert !topic_matches("#", "$$SYS/monitor/Clients")
+    assert !topic_matches("#", "$$SYS")
+    assert !topic_matches("+", "$$SYS")
+    assert !topic_matches("+/monitor/Clients", "$$SYS/monitor/Clients")
+    assert !topic_matches("+/+", "$$SYS/monitor")
+    assert !topic_matches("+/monitor/#", "$$SYS/monitor/Clients")
+
+    // Filters starting explicitly with '$' DO match '$'-topics
+    assert topic_matches("$$SYS/#", "$$SYS/monitor/Clients")
+    assert topic_matches("$$SYS/#", "$$SYS")
+    assert topic_matches("$$SYS/monitor/+", "$$SYS/monitor/Clients")
+    assert topic_matches("$$SYS/monitor/Clients", "$$SYS/monitor/Clients")
+    assert !topic_matches("$$SYS/monitor/+", "$$SYS/monitor/Clients/active")
+
+    // A '$' in a non-initial level is an ordinary character
+    assert topic_matches("/+", "/$$internal")
+    assert topic_matches("a/+", "a/$$metric")
+    assert topic_matches("#", "a/$$metric")
+}
+
+test "mqtt topic: OASIS §4.8.2 MQTT 5.0 Shared Subscriptions ($share/{ShareName}/{filter})" {
+    assert is_valid_topic_filter("$$share/group1/sensors/+/temp")
+    assert is_shared_subscription("$$share/group1/sensors/+/temp")
+    assert topic_matches("$$share/group1/sensors/+/temp", "sensors/room1/temp")
+    assert !topic_matches("$$share/group1/sensors/+/temp", "sensors/room1/hum")
+
+    assert is_valid_topic_filter("$$share/workers/#")
+    assert topic_matches("$$share/workers/#", "jobs/email/123")
+    // §4.7.2 '$' rule still applies to the unwrapped filter!
+    assert !topic_matches("$$share/workers/#", "$$SYS/broker/clients")
+    assert !topic_matches("$$share/workers/+/clients", "$$SYS/clients")
+    assert topic_matches("$$share/ops/$$SYS/#", "$$SYS/broker/clients")
+
+    // Exact span extraction
+    let span_opt: Option<SharedSubscriptionSpan> = split_shared_subscription("$$share/consumer1/a/+/b")
+    assert span_opt == .Some(SharedSubscriptionSpan {
+        share_start: 7u64,
+        share_end: 16u64,
+        filter_start: 17u64,
+        filter_end: 22u64,
+    })
+
+    // Non-shared filter starting with '$share' (no slash) is an ordinary '$' filter
+    assert is_valid_topic_filter("$$share")
+    assert !is_shared_subscription("$$share")
+    assert topic_matches("$$share", "$$share")
+
+    // Malformed shared subscriptions strictly rejected
+    assert !is_valid_topic_filter("$$share/")
+    assert !is_valid_topic_filter("$$share//sensors")
+    assert !is_valid_topic_filter("$$share/group1")
+    assert !is_valid_topic_filter("$$share/group1/")
+    assert !is_valid_topic_filter("$$share/g+1/sensors")
+    assert !is_valid_topic_filter("$$share/g#1/sensors")
+    assert !is_valid_topic_filter("$$share/group1/sensors/#/temp")
+    assert !is_shared_subscription("$$share/group1/")
+    assert !topic_matches("$$share/group1/", "a")
+}
+
+test "mqtt topic: validation of Topic Names vs Topic Filters, case sensitivity, spaces, UTF-8" {
+    assert is_valid_topic_name("Accounts payable")
+    assert is_valid_topic_name("/")
+    assert is_valid_topic_name("///")
+    assert is_valid_topic_name("casa/são-paulo/温度")
+    assert !is_valid_topic_name("")
+    assert !is_valid_topic_name("a/+/b")
+    assert !is_valid_topic_name("a/#")
+    assert !is_valid_topic_name("#")
+    assert !is_valid_topic_name("+")
+
+    // Topic matching is strictly case-sensitive and whitespace-sensitive (§4.7.3)
+    assert topic_matches("Accounts payable", "Accounts payable")
+    assert !topic_matches("Accounts payable", "accounts payable")
+    assert !topic_matches("Accounts", "Accounts ")
+    assert !topic_matches("a/b", "a/b/")
+    assert !topic_matches("a/b/", "a/b")
+    assert topic_matches("a/b/", "a/b/")
+
+    // Control chars in topic names/filters rejected
+    assert !is_valid_topic_name("a\nb")
+    assert !is_valid_topic_filter("a\nb")
+    assert !topic_matches("a\nb", "a\nb")
+}

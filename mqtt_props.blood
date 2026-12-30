@@ -1,0 +1,736 @@
+/// OASIS MQTT v5.0 Properties (§2.2.2): all 27 official property identifiers,
+/// per-packet context validation, duplicate rejection via zero-alloc `u64` bitmask,
+/// value invariant checks, and binary wire encoding/decoding.
+namespace mqtt_stomp
+
+// --- Official MQTT 5.0 Property Identifiers (Table 2-4) ---
+
+pub const PROP_PAYLOAD_FORMAT_INDICATOR: u8 = 0x01u8
+pub const PROP_MESSAGE_EXPIRY_INTERVAL: u8 = 0x02u8
+pub const PROP_CONTENT_TYPE: u8 = 0x03u8
+pub const PROP_RESPONSE_TOPIC: u8 = 0x08u8
+pub const PROP_CORRELATION_DATA: u8 = 0x09u8
+pub const PROP_SUBSCRIPTION_IDENTIFIER: u8 = 0x0Bu8
+pub const PROP_SESSION_EXPIRY_INTERVAL: u8 = 0x11u8
+pub const PROP_ASSIGNED_CLIENT_IDENTIFIER: u8 = 0x12u8
+pub const PROP_SERVER_KEEP_ALIVE: u8 = 0x13u8
+pub const PROP_AUTH_METHOD: u8 = 0x15u8
+pub const PROP_AUTH_DATA: u8 = 0x16u8
+pub const PROP_REQUEST_PROBLEM_INFO: u8 = 0x17u8
+pub const PROP_WILL_DELAY_INTERVAL: u8 = 0x18u8
+pub const PROP_REQUEST_RESPONSE_INFO: u8 = 0x19u8
+pub const PROP_RESPONSE_INFO: u8 = 0x1Au8
+pub const PROP_SERVER_REFERENCE: u8 = 0x1Cu8
+pub const PROP_REASON_STRING: u8 = 0x1Fu8
+pub const PROP_RECEIVE_MAXIMUM: u8 = 0x21u8
+pub const PROP_TOPIC_ALIAS_MAXIMUM: u8 = 0x22u8
+pub const PROP_TOPIC_ALIAS: u8 = 0x23u8
+pub const PROP_MAXIMUM_QOS: u8 = 0x24u8
+pub const PROP_RETAIN_AVAILABLE: u8 = 0x25u8
+pub const PROP_USER_PROPERTY: u8 = 0x26u8
+pub const PROP_MAXIMUM_PACKET_SIZE: u8 = 0x27u8
+pub const PROP_WILDCARD_SUBSCRIPTION_AVAILABLE: u8 = 0x28u8
+pub const PROP_SUBSCRIPTION_ID_AVAILABLE: u8 = 0x29u8
+pub const PROP_SHARED_SUBSCRIPTION_AVAILABLE: u8 = 0x2Au8
+
+/// Packet context governing which MQTT 5.0 properties are permitted and whether
+/// `SubscriptionIdentifier` may repeat (`Publish` allows multiple; `Subscribe` allows at most one).
+@derive(Copy, Eq, Show)
+pub enum PropertyContext {
+    Connect,
+    Will,
+    ConnAck,
+    Publish,
+    PubAck,
+    PubRec,
+    PubRel,
+    PubComp,
+    Subscribe,
+    SubAck,
+    Unsubscribe,
+    UnsubAck,
+    Disconnect,
+    Auth,
+    /// Standalone property list permitting all 27 properties (still enforces duplicate & value rules).
+    Any,
+}
+
+/// A single OASIS MQTT 5.0 Property (all 27 official identifiers from Table 2-4).
+@derive(Eq, Show)
+pub enum MqttProperty {
+    /// `0x01` — Payload Format Indicator (`0` = unspecified bytes, `1` = UTF-8).
+    PayloadFormatIndicator(u8),
+    /// `0x02` — Message Expiry Interval (seconds, 4-byte int).
+    MessageExpiryInterval(u32),
+    /// `0x03` — Content Type (UTF-8 string).
+    ContentType(str),
+    /// `0x08` — Response Topic (valid Topic Name without wildcards).
+    ResponseTopic(str),
+    /// `0x09` — Correlation Data (binary data).
+    CorrelationData(Vec<u8>),
+    /// `0x0B` — Subscription Identifier (`1..=268_435_455`, Variable Byte Integer).
+    SubscriptionIdentifier(u32),
+    /// `0x11` — Session Expiry Interval (seconds, 4-byte int).
+    SessionExpiryInterval(u32),
+    /// `0x12` — Assigned Client Identifier (UTF-8 string).
+    AssignedClientIdentifier(str),
+    /// `0x13` — Server Keep Alive (seconds, 2-byte int).
+    ServerKeepAlive(u16),
+    /// `0x15` — Authentication Method (UTF-8 string).
+    AuthMethod(str),
+    /// `0x16` — Authentication Data (binary data; requires `AuthMethod` to be present).
+    AuthData(Vec<u8>),
+    /// `0x17` — Request Problem Information (`0` or `1`).
+    RequestProblemInfo(bool),
+    /// `0x18` — Will Delay Interval (seconds, 4-byte int).
+    WillDelayInterval(u32),
+    /// `0x19` — Request Response Information (`0` or `1`).
+    RequestResponseInfo(bool),
+    /// `0x1A` — Response Information (UTF-8 string).
+    ResponseInfo(str),
+    /// `0x1C` — Server Reference (UTF-8 string).
+    ServerReference(str),
+    /// `0x1F` — Reason String (UTF-8 string).
+    ReasonString(str),
+    /// `0x21` — Receive Maximum (`1..=65535`, MUST NOT be `0`).
+    ReceiveMaximum(u16),
+    /// `0x22` — Topic Alias Maximum (2-byte int).
+    TopicAliasMaximum(u16),
+    /// `0x23` — Topic Alias (`1..=65535`, MUST NOT be `0`).
+    TopicAlias(u16),
+    /// `0x24` — Maximum QoS (`0` or `1`; QoS 2 is signaled by omitting this property).
+    MaximumQoS(u8),
+    /// `0x25` — Retain Available (`0` or `1`).
+    RetainAvailable(bool),
+    /// `0x26` — User Property (UTF-8 string pair, repeatable in every packet context).
+    UserProperty { pub key: str, pub value: str },
+    /// `0x27` — Maximum Packet Size (`1..=u32::MAX`, MUST NOT be `0`).
+    MaximumPacketSize(u32),
+    /// `0x28` — Wildcard Subscription Available (`0` or `1`).
+    WildcardSubscriptionAvailable(bool),
+    /// `0x29` — Subscription Identifier Available (`0` or `1`).
+    SubscriptionIdAvailable(bool),
+    /// `0x2A` — Shared Subscription Available (`0` or `1`).
+    SharedSubscriptionAvailable(bool),
+}
+
+/// Return the official 1-byte MQTT 5.0 property identifier for `p`.
+@inline
+pub fn MqttProperty.id(p: MqttProperty) -> u8 {
+    match p {
+        .PayloadFormatIndicator(_) => PROP_PAYLOAD_FORMAT_INDICATOR,
+        .MessageExpiryInterval(_) => PROP_MESSAGE_EXPIRY_INTERVAL,
+        .ContentType(_) => PROP_CONTENT_TYPE,
+        .ResponseTopic(_) => PROP_RESPONSE_TOPIC,
+        .CorrelationData(_) => PROP_CORRELATION_DATA,
+        .SubscriptionIdentifier(_) => PROP_SUBSCRIPTION_IDENTIFIER,
+        .SessionExpiryInterval(_) => PROP_SESSION_EXPIRY_INTERVAL,
+        .AssignedClientIdentifier(_) => PROP_ASSIGNED_CLIENT_IDENTIFIER,
+        .ServerKeepAlive(_) => PROP_SERVER_KEEP_ALIVE,
+        .AuthMethod(_) => PROP_AUTH_METHOD,
+        .AuthData(_) => PROP_AUTH_DATA,
+        .RequestProblemInfo(_) => PROP_REQUEST_PROBLEM_INFO,
+        .WillDelayInterval(_) => PROP_WILL_DELAY_INTERVAL,
+        .RequestResponseInfo(_) => PROP_REQUEST_RESPONSE_INFO,
+        .ResponseInfo(_) => PROP_RESPONSE_INFO,
+        .ServerReference(_) => PROP_SERVER_REFERENCE,
+        .ReasonString(_) => PROP_REASON_STRING,
+        .ReceiveMaximum(_) => PROP_RECEIVE_MAXIMUM,
+        .TopicAliasMaximum(_) => PROP_TOPIC_ALIAS_MAXIMUM,
+        .TopicAlias(_) => PROP_TOPIC_ALIAS,
+        .MaximumQoS(_) => PROP_MAXIMUM_QOS,
+        .RetainAvailable(_) => PROP_RETAIN_AVAILABLE,
+        .UserProperty { .. } => PROP_USER_PROPERTY,
+        .MaximumPacketSize(_) => PROP_MAXIMUM_PACKET_SIZE,
+        .WildcardSubscriptionAvailable(_) => PROP_WILDCARD_SUBSCRIPTION_AVAILABLE,
+        .SubscriptionIdAvailable(_) => PROP_SUBSCRIPTION_ID_AVAILABLE,
+        .SharedSubscriptionAvailable(_) => PROP_SHARED_SUBSCRIPTION_AVAILABLE,
+    }
+}
+
+/// Return `true` iff property `id` is permitted in `ctx` according to OASIS MQTT 5.0 Table 2-4.
+pub fn is_property_allowed(id: u8, ctx: PropertyContext) -> bool {
+    if ctx is .Any {
+        return true
+    }
+    if id == PROP_USER_PROPERTY {
+        return true
+    }
+    match ctx {
+        .Connect => match id {
+            0x11u8 | 0x15u8 | 0x16u8 | 0x17u8 | 0x19u8 | 0x21u8 | 0x22u8 | 0x27u8 => true,
+            _ => false,
+        },
+        .Will => match id {
+            0x01u8 | 0x02u8 | 0x03u8 | 0x08u8 | 0x09u8 | 0x18u8 => true,
+            _ => false,
+        },
+        .ConnAck => match id {
+            0x11u8 | 0x12u8 | 0x13u8 | 0x15u8 | 0x16u8 | 0x1Au8 | 0x1Cu8 | 0x1Fu8
+            | 0x21u8 | 0x22u8 | 0x24u8 | 0x25u8 | 0x27u8 | 0x28u8 | 0x29u8 | 0x2Au8 => true,
+            _ => false,
+        },
+        .Publish => match id {
+            0x01u8 | 0x02u8 | 0x03u8 | 0x08u8 | 0x09u8 | 0x0Bu8 | 0x23u8 => true,
+            _ => false,
+        },
+        .PubAck | .PubRec | .PubRel | .PubComp | .SubAck | .UnsubAck => id == PROP_REASON_STRING,
+        .Subscribe => id == PROP_SUBSCRIPTION_IDENTIFIER,
+        .Unsubscribe => false,
+        .Disconnect => id == PROP_SESSION_EXPIRY_INTERVAL || id == PROP_REASON_STRING || id == PROP_SERVER_REFERENCE,
+        .Auth => id == PROP_AUTH_METHOD || id == PROP_AUTH_DATA || id == PROP_REASON_STRING,
+        .Any => true,
+    }
+}
+
+/// Return `true` iff property `id` may appear multiple times in `ctx`.
+@inline
+priv fn is_property_repeatable(id: u8, ctx: PropertyContext) -> bool {
+    if id == PROP_USER_PROPERTY {
+        return true
+    }
+    if id == PROP_SUBSCRIPTION_IDENTIFIER && (ctx is .Publish | .Any) {
+        return true
+    }
+    false
+}
+
+/// Ordered collection of MQTT 5.0 Properties attached to a packet or Last Will.
+@derive(Eq, Show)
+pub struct MqttProperties {
+    /// Wire-ordered list of properties (empty in MQTT v3.1.1).
+    pub items: Vec<MqttProperty>,
+}
+
+/// Create an empty `MqttProperties` list (zero heap allocations).
+@inline
+pub fn MqttProperties.empty() -> MqttProperties {
+    MqttProperties { items: Vec.new<MqttProperty>() }
+}
+
+/// Return `true` iff no properties are present.
+@inline
+pub fn MqttProperties.is_empty(props: MqttProperties) -> bool {
+    props.items.is_empty()
+}
+
+/// Return the number of property entries.
+@inline
+pub fn MqttProperties.len(props: MqttProperties) -> u64 {
+    props.items.len()
+}
+
+/// Append a property to `props`.
+@inline
+pub fn MqttProperties.push(mut props: MqttProperties, move prop: MqttProperty) {
+    props.items.push(move prop)
+}
+
+/// Append a `UserProperty` key-value pair to `props`.
+@inline
+pub fn MqttProperties.push_user_property(mut props: MqttProperties, move key: str, move value: str) {
+    props.items.push(.UserProperty { key, value })
+}
+
+/// Return the `PayloadFormatIndicator` value if present.
+pub fn MqttProperties.payload_format_indicator(props: MqttProperties) -> Option<u8> {
+    for p in props.items {
+        if p is .PayloadFormatIndicator(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Return the `MessageExpiryInterval` value if present.
+pub fn MqttProperties.message_expiry_interval(props: MqttProperties) -> Option<u32> {
+    for p in props.items {
+        if p is .MessageExpiryInterval(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Return the `ContentType` string if present.
+pub fn MqttProperties.content_type(props: MqttProperties) -> Option<str> {
+    for p in props.items {
+        if p is .ContentType(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Return the `ResponseTopic` string if present.
+pub fn MqttProperties.response_topic(props: MqttProperties) -> Option<str> {
+    for p in props.items {
+        if p is .ResponseTopic(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Return the `SessionExpiryInterval` value if present.
+pub fn MqttProperties.session_expiry_interval(props: MqttProperties) -> Option<u32> {
+    for p in props.items {
+        if p is .SessionExpiryInterval(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Return the `TopicAlias` value if present.
+pub fn MqttProperties.topic_alias(props: MqttProperties) -> Option<u16> {
+    for p in props.items {
+        if p is .TopicAlias(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Return the `ReasonString` if present.
+pub fn MqttProperties.reason_string(props: MqttProperties) -> Option<str> {
+    for p in props.items {
+        if p is .ReasonString(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Return the `ReceiveMaximum` value if present.
+pub fn MqttProperties.receive_maximum(props: MqttProperties) -> Option<u16> {
+    for p in props.items {
+        if p is .ReceiveMaximum(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Return the `MaximumPacketSize` value if present.
+pub fn MqttProperties.maximum_packet_size(props: MqttProperties) -> Option<u32> {
+    for p in props.items {
+        if p is .MaximumPacketSize(v) { return .Some(v) }
+    }
+    .None
+}
+
+/// Return the `AuthMethod` string if present.
+pub fn MqttProperties.auth_method(props: MqttProperties) -> Option<str> {
+    for p in props.items {
+        if p is .AuthMethod(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+/// Return all `SubscriptionIdentifier` values in wire order.
+pub fn MqttProperties.subscription_identifiers(props: MqttProperties) -> Vec<u32> {
+    let out: Vec<u32> = Vec.new<u32>()
+    for p in props.items {
+        if p is .SubscriptionIdentifier(v) {
+            out.push(v)
+        }
+    }
+    out
+}
+
+/// Return all `UserProperty` `(key, value)` pairs in wire order.
+pub fn MqttProperties.user_properties(props: MqttProperties) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new<(str, str)>()
+    for p in props.items {
+        if p is .UserProperty { key, value } {
+            out.push((key.clone(), value.clone()))
+        }
+    }
+    out
+}
+
+/// Validate a single `MqttProperty`'s semantic value invariants and return its wire payload size (excluding the 1-byte ID).
+priv fn validate_and_size_property(p: MqttProperty) -> u64 fails { MqttError } {
+    match p {
+        .PayloadFormatIndicator(v) => {
+            if v > 1u8 { fail .InvalidPropertyValue { id: PROP_PAYLOAD_FORMAT_INDICATOR } }
+            1u64
+        },
+        .MessageExpiryInterval(_) => 4u64,
+        .ContentType(s) => mqtt_str_wire_len(s)?,
+        .ResponseTopic(s) => {
+            if !is_valid_topic_name(s) {
+                fail .InvalidPropertyValue { id: PROP_RESPONSE_TOPIC }
+            }
+            mqtt_str_wire_len(s)?
+        },
+        .CorrelationData(d) => {
+            if d.len() > MQTT_MAX_STR_LEN { fail .BinaryDataTooLong { len: d.len() } }
+            2u64 + d.len()
+        },
+        .SubscriptionIdentifier(v) => {
+            if v == 0u32 || v > MQTT_MAX_VARINT {
+                fail .InvalidPropertyValue { id: PROP_SUBSCRIPTION_IDENTIFIER }
+            }
+            varint_encoded_len(v)?
+        },
+        .SessionExpiryInterval(_) => 4u64,
+        .AssignedClientIdentifier(s) => mqtt_str_wire_len(s)?,
+        .ServerKeepAlive(_) => 2u64,
+        .AuthMethod(s) => mqtt_str_wire_len(s)?,
+        .AuthData(d) => {
+            if d.len() > MQTT_MAX_STR_LEN { fail .BinaryDataTooLong { len: d.len() } }
+            2u64 + d.len()
+        },
+        .RequestProblemInfo(_) => 1u64,
+        .WillDelayInterval(_) => 4u64,
+        .RequestResponseInfo(_) => 1u64,
+        .ResponseInfo(s) => mqtt_str_wire_len(s)?,
+        .ServerReference(s) => mqtt_str_wire_len(s)?,
+        .ReasonString(s) => mqtt_str_wire_len(s)?,
+        .ReceiveMaximum(v) => {
+            if v == 0u16 { fail .InvalidPropertyValue { id: PROP_RECEIVE_MAXIMUM } }
+            2u64
+        },
+        .TopicAliasMaximum(_) => 2u64,
+        .TopicAlias(v) => {
+            if v == 0u16 { fail .InvalidPropertyValue { id: PROP_TOPIC_ALIAS } }
+            2u64
+        },
+        .MaximumQoS(v) => {
+            if v > 1u8 { fail .InvalidPropertyValue { id: PROP_MAXIMUM_QOS } }
+            1u64
+        },
+        .RetainAvailable(_) => 1u64,
+        .UserProperty { key, value } => {
+            let kl: u64 = mqtt_str_wire_len(key)?
+            let vl: u64 = mqtt_str_wire_len(value)?
+            kl + vl
+        },
+        .MaximumPacketSize(v) => {
+            if v == 0u32 { fail .InvalidPropertyValue { id: PROP_MAXIMUM_PACKET_SIZE } }
+            4u64
+        },
+        .WildcardSubscriptionAvailable(_) => 1u64,
+        .SubscriptionIdAvailable(_) => 1u64,
+        .SharedSubscriptionAvailable(_) => 1u64,
+    }
+}
+
+/// Validate all properties in `props` for `ctx` (context eligibility, non-duplication, value invariants,
+/// and `AuthData` requiring `AuthMethod`) and return the encoded property payload byte length
+/// (excluding the leading Properties Length Variable Byte Integer).
+pub fn validate_properties(props: MqttProperties, ctx: PropertyContext) -> u64 fails { MqttError } {
+    let seen: u64 = 0u64
+    let body_len: u64 = 0u64
+    for p in props.items {
+        let id: u8 = p.id()
+        if !is_property_allowed(id, ctx) {
+            fail .DisallowedProperty { id }
+        }
+        let bit: u64 = 1u64 << id.to_u64()
+        if !is_property_repeatable(id, ctx) && (seen & bit) != 0u64 {
+            fail .DuplicateProperty { id }
+        }
+        seen = seen | bit
+        let val_len: u64 = validate_and_size_property(p)?
+        // All 27 official IDs are <= 42 (< 128), so each ID occupies 1 byte on the wire.
+        body_len = body_len + 1u64 + val_len
+    }
+    // MQTT 5.0 §3.1.2.11.10 / §3.2.2.3.15: AuthData MUST NOT be present without AuthMethod.
+    let has_auth_data: bool = (seen & (1u64 << PROP_AUTH_DATA.to_u64())) != 0u64
+    let has_auth_method: bool = (seen & (1u64 << PROP_AUTH_METHOD.to_u64())) != 0u64
+    if has_auth_data && !has_auth_method {
+        fail .InvalidPropertyValue { id: PROP_AUTH_DATA }
+    }
+    if body_len > MQTT_MAX_VARINT.to_u64() {
+        fail .VarintOutOfRange { value: MQTT_MAX_VARINT + 1u32 }
+    }
+    body_len
+}
+
+/// Encode `props` (leading Properties Length VBI + each property entry) into `out`.
+pub fn encode_properties_into(mut out: std.bytes.Bytes, props: MqttProperties, ctx: PropertyContext) fails { MqttError } {
+    let body_len: u64 = validate_properties(props, ctx)?
+    encode_varint_into(mut out, body_len.to_u32())?
+    for p in props.items {
+        out.push_byte(p.id())
+        match p {
+            .PayloadFormatIndicator(v) => out.push_byte(v),
+            .MessageExpiryInterval(v) => out.push_u32_be(v),
+            .ContentType(s) => write_mqtt_str(mut out, s)?,
+            .ResponseTopic(s) => write_mqtt_str(mut out, s)?,
+            .CorrelationData(d) => write_mqtt_binary(mut out, d)?,
+            .SubscriptionIdentifier(v) => encode_varint_into(mut out, v)?,
+            .SessionExpiryInterval(v) => out.push_u32_be(v),
+            .AssignedClientIdentifier(s) => write_mqtt_str(mut out, s)?,
+            .ServerKeepAlive(v) => out.push_u16_be(v),
+            .AuthMethod(s) => write_mqtt_str(mut out, s)?,
+            .AuthData(d) => write_mqtt_binary(mut out, d)?,
+            .RequestProblemInfo(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+            .WillDelayInterval(v) => out.push_u32_be(v),
+            .RequestResponseInfo(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+            .ResponseInfo(s) => write_mqtt_str(mut out, s)?,
+            .ServerReference(s) => write_mqtt_str(mut out, s)?,
+            .ReasonString(s) => write_mqtt_str(mut out, s)?,
+            .ReceiveMaximum(v) => out.push_u16_be(v),
+            .TopicAliasMaximum(v) => out.push_u16_be(v),
+            .TopicAlias(v) => out.push_u16_be(v),
+            .MaximumQoS(v) => out.push_byte(v),
+            .RetainAvailable(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+            .UserProperty { key, value } => {
+                write_mqtt_str(mut out, key)?
+                write_mqtt_str(mut out, value)?
+            },
+            .MaximumPacketSize(v) => out.push_u32_be(v),
+            .WildcardSubscriptionAvailable(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+            .SubscriptionIdAvailable(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+            .SharedSubscriptionAvailable(b) => out.push_byte(if b { 1u8 } else { 0u8 }),
+        }
+    }
+}
+
+/// Encode `props` to a fresh `Vec<u8>`.
+pub fn encode_properties(props: MqttProperties, ctx: PropertyContext) -> Vec<u8> fails { MqttError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_properties_into(mut out, props, ctx)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Read a single 0/1 boolean byte property at `buf[pos]`.
+@inline
+priv fn read_prop_bool(buf: [u8], pos: u64, limit: u64, id: u8) -> (bool, u64) fails { MqttError } {
+    if pos >= limit {
+        fail .PropertyLengthMismatch
+    }
+    let b: u8 = buf[pos]
+    if b > 1u8 {
+        fail .InvalidPropertyValue { id }
+    }
+    (b == 1u8, pos + 1u64)
+}
+
+/// Read an MQTT UTF-8 property string within `prop_end`, mapping truncation to `PropertyLengthMismatch`.
+@inline
+priv fn read_prop_str(buf: [u8], pos: u64, prop_end: u64) -> (str, u64) fails { MqttError } {
+    read_mqtt_str(buf, pos, prop_end) catch {
+        MqttError.InvalidRemainingLength { .. } => fail .PropertyLengthMismatch,
+        _ => ?,
+    }
+}
+
+/// Read an MQTT Binary Data property within `prop_end`, mapping truncation to `PropertyLengthMismatch`.
+@inline
+priv fn read_prop_binary(buf: [u8], pos: u64, prop_end: u64) -> (Vec<u8>, u64) fails { MqttError } {
+    read_mqtt_binary(buf, pos, prop_end) catch {
+        MqttError.InvalidRemainingLength { .. } => fail .PropertyLengthMismatch,
+        _ => ?,
+    }
+}
+
+/// Decode an MQTT 5.0 Properties block starting at `buf[pos]` (bounded by `limit`),
+/// returning `(properties, next_pos)`.
+pub fn decode_properties_at(buf: [u8], pos: u64, limit: u64, ctx: PropertyContext) -> (MqttProperties, u64) fails { MqttError } {
+    let (prop_len_u32, vbi_len): (u32, u64) = decode_varint_limit(buf, pos, limit) catch {
+        MqttError.Incomplete => fail .PropertyLengthMismatch,
+        _ => ?,
+    }
+    let cursor: u64 = pos + vbi_len
+    let prop_end: u64 = cursor + prop_len_u32.to_u64()
+    if prop_end > limit {
+        fail .PropertyLengthMismatch
+    }
+    let items: Vec<MqttProperty> = Vec.new<MqttProperty>()
+    let seen: u64 = 0u64
+
+    while cursor < prop_end {
+        let (id_u32, id_len): (u32, u64) = decode_varint_limit(buf, cursor, prop_end) catch {
+            MqttError.Incomplete => fail .PropertyLengthMismatch,
+            _ => ?,
+        }
+        cursor += id_len
+        if cursor > prop_end {
+            fail .PropertyLengthMismatch
+        }
+        if id_u32 > 0x2Au32 {
+            fail .UnknownPropertyId { id: id_u32 }
+        }
+        let id: u8 = id_u32.to_u8()
+
+        // Recognize known property IDs first so unknown IDs inside 0..=42 report UnknownPropertyId
+        let known: bool = match id {
+            0x01u8 | 0x02u8 | 0x03u8 | 0x08u8 | 0x09u8 | 0x0Bu8 | 0x11u8 | 0x12u8
+            | 0x13u8 | 0x15u8 | 0x16u8 | 0x17u8 | 0x18u8 | 0x19u8 | 0x1Au8 | 0x1Cu8
+            | 0x1Fu8 | 0x21u8 | 0x22u8 | 0x23u8 | 0x24u8 | 0x25u8 | 0x26u8 | 0x27u8
+            | 0x28u8 | 0x29u8 | 0x2Au8 => true,
+            _ => false,
+        }
+        if !known {
+            fail .UnknownPropertyId { id: id_u32 }
+        }
+        if !is_property_allowed(id, ctx) {
+            fail .DisallowedProperty { id }
+        }
+        let bit: u64 = 1u64 << id.to_u64()
+        if !is_property_repeatable(id, ctx) && (seen & bit) != 0u64 {
+            fail .DuplicateProperty { id }
+        }
+        seen = seen | bit
+
+        let prop: MqttProperty = match id {
+            0x01u8 => {
+                if cursor >= prop_end { fail .PropertyLengthMismatch }
+                let v: u8 = buf[cursor]
+                if v > 1u8 { fail .InvalidPropertyValue { id } }
+                cursor += 1u64
+                .PayloadFormatIndicator(v)
+            },
+            0x02u8 => {
+                if cursor + 4u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u32 = read_u32_be(buf, cursor, prop_end)?
+                cursor += 4u64
+                .MessageExpiryInterval(v)
+            },
+            0x03u8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                cursor = nxt
+                .ContentType(s)
+            },
+            0x08u8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                if !is_valid_topic_name(s) {
+                    fail .InvalidPropertyValue { id }
+                }
+                cursor = nxt
+                .ResponseTopic(s)
+            },
+            0x09u8 => {
+                let (d, nxt): (Vec<u8>, u64) = read_prop_binary(buf, cursor, prop_end)?
+                cursor = nxt
+                .CorrelationData(d)
+            },
+            0x0Bu8 => {
+                let (v, vlen): (u32, u64) = decode_varint_limit(buf, cursor, prop_end) catch {
+                    MqttError.Incomplete => fail .PropertyLengthMismatch,
+                    _ => ?,
+                }
+                if v == 0u32 { fail .InvalidPropertyValue { id } }
+                cursor += vlen
+                .SubscriptionIdentifier(v)
+            },
+            0x11u8 => {
+                if cursor + 4u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u32 = read_u32_be(buf, cursor, prop_end)?
+                cursor += 4u64
+                .SessionExpiryInterval(v)
+            },
+            0x12u8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                cursor = nxt
+                .AssignedClientIdentifier(s)
+            },
+            0x13u8 => {
+                if cursor + 2u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u16 = read_u16_be(buf, cursor, prop_end)?
+                cursor += 2u64
+                .ServerKeepAlive(v)
+            },
+            0x15u8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                cursor = nxt
+                .AuthMethod(s)
+            },
+            0x16u8 => {
+                let (d, nxt): (Vec<u8>, u64) = read_prop_binary(buf, cursor, prop_end)?
+                cursor = nxt
+                .AuthData(d)
+            },
+            0x17u8 => {
+                let (b, nxt): (bool, u64) = read_prop_bool(buf, cursor, prop_end, id)?
+                cursor = nxt
+                .RequestProblemInfo(b)
+            },
+            0x18u8 => {
+                if cursor + 4u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u32 = read_u32_be(buf, cursor, prop_end)?
+                cursor += 4u64
+                .WillDelayInterval(v)
+            },
+            0x19u8 => {
+                let (b, nxt): (bool, u64) = read_prop_bool(buf, cursor, prop_end, id)?
+                cursor = nxt
+                .RequestResponseInfo(b)
+            },
+            0x1Au8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                cursor = nxt
+                .ResponseInfo(s)
+            },
+            0x1Cu8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                cursor = nxt
+                .ServerReference(s)
+            },
+            0x1Fu8 => {
+                let (s, nxt): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                cursor = nxt
+                .ReasonString(s)
+            },
+            0x21u8 => {
+                if cursor + 2u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u16 = read_u16_be(buf, cursor, prop_end)?
+                if v == 0u16 { fail .InvalidPropertyValue { id } }
+                cursor += 2u64
+                .ReceiveMaximum(v)
+            },
+            0x22u8 => {
+                if cursor + 2u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u16 = read_u16_be(buf, cursor, prop_end)?
+                cursor += 2u64
+                .TopicAliasMaximum(v)
+            },
+            0x23u8 => {
+                if cursor + 2u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u16 = read_u16_be(buf, cursor, prop_end)?
+                if v == 0u16 { fail .InvalidPropertyValue { id } }
+                cursor += 2u64
+                .TopicAlias(v)
+            },
+            0x24u8 => {
+                if cursor >= prop_end { fail .PropertyLengthMismatch }
+                let v: u8 = buf[cursor]
+                if v > 1u8 { fail .InvalidPropertyValue { id } }
+                cursor += 1u64
+                .MaximumQoS(v)
+            },
+            0x25u8 => {
+                let (b, nxt): (bool, u64) = read_prop_bool(buf, cursor, prop_end, id)?
+                cursor = nxt
+                .RetainAvailable(b)
+            },
+            0x26u8 => {
+                let (k, nxt1): (str, u64) = read_prop_str(buf, cursor, prop_end)?
+                let (v, nxt2): (str, u64) = read_prop_str(buf, nxt1, prop_end)?
+                cursor = nxt2
+                .UserProperty { key: k, value: v }
+            },
+            0x27u8 => {
+                if cursor + 4u64 > prop_end { fail .PropertyLengthMismatch }
+                let v: u32 = read_u32_be(buf, cursor, prop_end)?
+                if v == 0u32 { fail .InvalidPropertyValue { id } }
+                cursor += 4u64
+                .MaximumPacketSize(v)
+            },
+            0x28u8 => {
+                let (b, nxt): (bool, u64) = read_prop_bool(buf, cursor, prop_end, id)?
+                cursor = nxt
+                .WildcardSubscriptionAvailable(b)
+            },
+            0x29u8 => {
+                let (b, nxt): (bool, u64) = read_prop_bool(buf, cursor, prop_end, id)?
+                cursor = nxt
+                .SubscriptionIdAvailable(b)
+            },
+            0x2Au8 => {
+                let (b, nxt): (bool, u64) = read_prop_bool(buf, cursor, prop_end, id)?
+                cursor = nxt
+                .SharedSubscriptionAvailable(b)
+            },
+            _ => fail .UnknownPropertyId { id: id_u32 },
+        }
+        items.push(move prop)
+    }
+
+    let has_auth_data: bool = (seen & (1u64 << PROP_AUTH_DATA.to_u64())) != 0u64
+    let has_auth_method: bool = (seen & (1u64 << PROP_AUTH_METHOD.to_u64())) != 0u64
+    if has_auth_data && !has_auth_method {
+        fail .InvalidPropertyValue { id: PROP_AUTH_DATA }
+    }
+
+    (MqttProperties { items }, prop_end)
+}

@@ -1,0 +1,769 @@
+/// STOMP Protocol Specification Version 1.2 sans-I/O frame codec and zero-allocation
+/// incremental stream framer (`next_stomp_frame`).
+///
+/// Implements:
+/// - All 11 client commands (`CONNECT`, `STOMP`, `SEND`, `SUBSCRIBE`, `UNSUBSCRIBE`,
+///   `BEGIN`, `COMMIT`, `ABORT`, `ACK`, `NACK`, `DISCONNECT`) and all 4 server commands
+///   (`CONNECTED`, `MESSAGE`, `RECEIPT`, `ERROR`).
+/// - Exact STOMP 1.2 header escaping (`\r`, `\n`, `\c`, `\\`), with the STOMP 1.2 caveat
+///   that `CONNECT` and `CONNECTED` frames do NOT escape/unescape headers.
+/// - Binary NUL-safe payloads via `content-length` alongside NUL-terminated frames,
+///   repeated header preservation (first header wins on lookup), LF and CRLF line endings,
+///   and heart-beat EOLs (`\n` / `\r\n`) between frames.
+///
+/// `next_stomp_frame` executes strictly over borrowed `[u8]` with zero heap allocations
+/// (verified under `@budget(max_heap_allocs: 0)`).
+namespace mqtt_stomp
+
+/// Maximum accepted `content-length` in bytes (256 MiB) to guard against arithmetic overflow on untrusted input.
+priv const MAX_STOMP_CONTENT_LENGTH: u64 = 268_435_456u64
+
+/// All official STOMP 1.2 client and server frame commands.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum StompCommand {
+    // --- Client commands ---
+    /// `CONNECT` (client handshake; no header escaping per STOMP 1.2).
+    Connect,
+    /// `STOMP` (STOMP 1.1/1.2 handshake alias).
+    Stomp,
+    /// `SEND` (publish message to a destination; may carry a body).
+    Send,
+    /// `SUBSCRIBE` (register a subscription).
+    Subscribe,
+    /// `UNSUBSCRIBE` (remove a subscription).
+    Unsubscribe,
+    /// `BEGIN` (start a transaction).
+    Begin,
+    /// `COMMIT` (commit a transaction).
+    Commit,
+    /// `ABORT` (roll back a transaction).
+    Abort,
+    /// `ACK` (acknowledge consumption of a message).
+    Ack,
+    /// `NACK` (reject consumption of a message).
+    Nack,
+    /// `DISCONNECT` (graceful disconnect).
+    Disconnect,
+    // --- Server commands ---
+    /// `CONNECTED` (server handshake acknowledgment; no header escaping per STOMP 1.2).
+    Connected,
+    /// `MESSAGE` (server message delivery; may carry a body).
+    Message,
+    /// `RECEIPT` (server confirmation of a client frame).
+    Receipt,
+    /// `ERROR` (server protocol/application error; may carry a body).
+    Error,
+}
+
+/// Canonical uppercase wire name of `cmd`.
+pub fn StompCommand.as_str(cmd: StompCommand) -> str {
+    match cmd {
+        .Connect => "CONNECT",
+        .Stomp => "STOMP",
+        .Send => "SEND",
+        .Subscribe => "SUBSCRIBE",
+        .Unsubscribe => "UNSUBSCRIBE",
+        .Begin => "BEGIN",
+        .Commit => "COMMIT",
+        .Abort => "ABORT",
+        .Ack => "ACK",
+        .Nack => "NACK",
+        .Disconnect => "DISCONNECT",
+        .Connected => "CONNECTED",
+        .Message => "MESSAGE",
+        .Receipt => "RECEIPT",
+        .Error => "ERROR",
+    }
+}
+
+/// Return `true` iff `cmd` is a client-to-server STOMP 1.2 command.
+@inline
+pub fn StompCommand.is_client(cmd: StompCommand) -> bool {
+    !(cmd is .Connected | .Message | .Receipt | .Error)
+}
+
+/// Return `true` iff `cmd` is a server-to-client STOMP 1.2 command.
+@inline
+pub fn StompCommand.is_server(cmd: StompCommand) -> bool {
+    cmd is .Connected | .Message | .Receipt | .Error
+}
+
+/// Return `true` iff STOMP 1.2 allows `cmd` to carry a non-empty body (`SEND`, `MESSAGE`, `ERROR`).
+@inline
+pub fn StompCommand.allows_body(cmd: StompCommand) -> bool {
+    cmd is .Send | .Message | .Error
+}
+
+/// Return `true` iff STOMP 1.2 applies header escaping (`\r`, `\n`, `\c`, `\\`) to `cmd`.
+/// Per STOMP 1.2 spec, `CONNECT` and `CONNECTED` do NOT escape/unescape headers.
+@inline
+pub fn StompCommand.escapes_headers(cmd: StompCommand) -> bool {
+    !(cmd is .Connect | .Connected)
+}
+
+/// Compare `buf[start..end]` against an ASCII literal slice `lit` with zero allocations.
+@inline
+priv fn slice_range_eq(buf: [u8], start: u64, end: u64, lit: [u8]) -> bool {
+    let n: u64 = end - start
+    if n != lit.len() {
+        return false
+    }
+    for i in 0u64..n {
+        if buf[start + i] != lit[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Parse a `StompCommand` from `buf[start..end]` with zero allocations.
+priv fn parse_stomp_command_range(buf: [u8], start: u64, end: u64) -> StompCommand fails { StompError } {
+    let n: u64 = end - start
+    match n {
+        3u64 => {
+            if slice_range_eq(buf, start, end, "ACK") { return .Ack }
+        },
+        4u64 => {
+            if slice_range_eq(buf, start, end, "SEND") { return .Send }
+            if slice_range_eq(buf, start, end, "NACK") { return .Nack }
+        },
+        5u64 => {
+            if slice_range_eq(buf, start, end, "STOMP") { return .Stomp }
+            if slice_range_eq(buf, start, end, "BEGIN") { return .Begin }
+            if slice_range_eq(buf, start, end, "ABORT") { return .Abort }
+            if slice_range_eq(buf, start, end, "ERROR") { return .Error }
+        },
+        6u64 => {
+            if slice_range_eq(buf, start, end, "COMMIT") { return .Commit }
+        },
+        7u64 => {
+            if slice_range_eq(buf, start, end, "CONNECT") { return .Connect }
+            if slice_range_eq(buf, start, end, "MESSAGE") { return .Message }
+            if slice_range_eq(buf, start, end, "RECEIPT") { return .Receipt }
+        },
+        9u64 => {
+            if slice_range_eq(buf, start, end, "SUBSCRIBE") { return .Subscribe }
+            if slice_range_eq(buf, start, end, "CONNECTED") { return .Connected }
+        },
+        10u64 => {
+            if slice_range_eq(buf, start, end, "DISCONNECT") { return .Disconnect }
+        },
+        11u64 => {
+            if slice_range_eq(buf, start, end, "UNSUBSCRIBE") { return .Unsubscribe }
+        },
+        _ => {},
+    }
+    fail .UnknownCommand
+}
+
+/// Parse a `StompCommand` from raw ASCII bytes.
+pub fn StompCommand.from_bytes(bytes: [u8]) -> StompCommand fails { StompError } {
+    parse_stomp_command_range(bytes, 0u64, bytes.len())?
+}
+
+/// A single decoded STOMP 1.2 header key-value entry.
+@derive(Eq, Show)
+pub struct StompHeader {
+    /// Decoded UTF-8 header name (non-empty).
+    pub key: str,
+    /// Decoded UTF-8 header value.
+    pub value: str,
+}
+
+/// A decoded STOMP 1.2 frame with ordered headers and NUL-safe binary body.
+@derive(Eq, Show)
+pub struct StompFrame {
+    /// Frame command.
+    pub command: StompCommand,
+    /// Wire-ordered list of headers (duplicate headers preserved; first wins on lookup).
+    pub headers: Vec<StompHeader>,
+    /// Arbitrary binary frame body (may contain embedded `0x00` bytes).
+    pub body: Vec<u8>,
+}
+
+/// Construct an empty `StompFrame` with no headers and empty body.
+pub fn StompFrame.new(command: StompCommand) -> StompFrame {
+    StompFrame {
+        command,
+        headers: Vec.new<StompHeader>(),
+        body: Vec.new<u8>(),
+    }
+}
+
+/// Append a header entry `(key, value)` to `frame`.
+@inline
+pub fn StompFrame.push_header(mut frame: StompFrame, move key: str, move value: str) {
+    frame.headers.push(StompHeader { key, value })
+}
+
+/// Look up the FIRST header matching `name` per STOMP 1.2 repeated-header semantics.
+pub fn StompFrame.header(frame: StompFrame, name: str) -> Option<str> {
+    for h in frame.headers {
+        if h.key == name {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Return all values for headers matching `name` in wire order.
+pub fn StompFrame.headers_all(frame: StompFrame, name: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new<str>()
+    for h in frame.headers {
+        if h.key == name {
+            out.push(h.value.clone())
+        }
+    }
+    out
+}
+
+/// Result of zero-allocation incremental STOMP 1.2 stream scanning (`next_stomp_frame`).
+@derive(Copy, Eq, Show)
+pub enum StompScan {
+    /// A STOMP heart-beat EOL (`\n` = 1 byte, or `\r\n` = 2 bytes) occupies `buf[0..len]`.
+    Heartbeat { pub len: u64 },
+    /// A complete STOMP 1.2 frame occupies `buf[0..total_len]` with body slice `buf[body_start..body_end]`.
+    Complete {
+        /// Decoded STOMP 1.2 command.
+        pub command: StompCommand,
+        /// Start byte offset of the body (immediately after the blank line `EOL`).
+        pub body_start: u64,
+        /// Exclusive end byte offset of the body (index of the terminating `0x00` octet).
+        pub body_end: u64,
+        /// Total wire length of the frame (`body_end + 1`, inclusive of terminating `0x00`).
+        pub total_len: u64,
+    },
+    /// More bytes are needed before a complete frame or heart-beat can be determined.
+    Incomplete,
+    /// Protocol or framing error detected at the front of the stream.
+    Invalid(StompError),
+}
+
+/// Validate standard RFC 3629 UTF-8 over `buf[start..end]` with zero heap allocations.
+priv fn validate_stomp_utf8_range(buf: [u8], start: u64, end: u64) fails { StompError } {
+    let i: u64 = start
+    while i < end {
+        let b0: u8 = buf[i]
+        if b0 < 0x80u8 {
+            i += 1u64
+        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
+            if i + 1u64 >= end { fail .InvalidUtf8 { at: i } }
+            let b1: u8 = buf[i + 1u64]
+            if (b1 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 1u64 } }
+            i += 2u64
+        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
+            if i + 2u64 >= end { fail .InvalidUtf8 { at: i } }
+            let b1: u8 = buf[i + 1u64]
+            let b2: u8 = buf[i + 2u64]
+            if (b1 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 1u64 } }
+            if (b2 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 2u64 } }
+            if b0 == 0xE0u8 && b1 < 0xA0u8 { fail .InvalidUtf8 { at: i } }
+            if b0 == 0xEDu8 && b1 >= 0xA0u8 { fail .InvalidUtf8 { at: i } }
+            i += 3u64
+        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
+            if i + 3u64 >= end { fail .InvalidUtf8 { at: i } }
+            let b1: u8 = buf[i + 1u64]
+            let b2: u8 = buf[i + 2u64]
+            let b3: u8 = buf[i + 3u64]
+            if (b1 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 1u64 } }
+            if (b2 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 2u64 } }
+            if (b3 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 3u64 } }
+            if b0 == 0xF0u8 && b1 < 0x90u8 { fail .InvalidUtf8 { at: i } }
+            if b0 == 0xF4u8 && b1 >= 0x90u8 { fail .InvalidUtf8 { at: i } }
+            i += 4u64
+        } else {
+            fail .InvalidUtf8 { at: i }
+        }
+    }
+}
+
+/// Parse an unsigned decimal integer `content-length` from `buf[start..end]` with zero allocations.
+priv fn parse_content_length_range(buf: [u8], start: u64, end: u64) -> u64 fails { StompError } {
+    if start >= end {
+        fail .InvalidContentLength { at: start }
+    }
+    let acc: u64 = 0u64
+    for i in start..end {
+        let b: u8 = buf[i]
+        if b < 48u8 || b > 57u8 {
+            fail .InvalidContentLength { at: i }
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if acc > (MAX_STOMP_CONTENT_LENGTH - d) / 10u64 {
+            fail .InvalidContentLength { at: i }
+        }
+        acc = acc * 10u64 + d
+    }
+    acc
+}
+
+/// Validate a raw STOMP 1.2 header segment `buf[start..end]` with zero allocations.
+/// When `escapes == true`, validates `\r`, `\n`, `\c`, `\\` escape sequences and forbids unescaped `:`.
+/// Always forbids NUL (`0x00`), CR (`0x0D`), and LF (`0x0A`).
+priv fn validate_header_segment(buf: [u8], start: u64, end: u64, escapes: bool, allow_colon: bool) fails { StompError } {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = buf[i]
+        if b == 0u8 || b == 10u8 || b == 13u8 {
+            fail .InvalidHeader { at: i }
+        }
+        if b == 58u8 && !allow_colon {
+            fail .InvalidHeader { at: i }
+        }
+        if escapes && b == 92u8 {
+            if i + 1u64 >= end {
+                fail .InvalidHeaderEscape { at: i }
+            }
+            let esc: u8 = buf[i + 1u64]
+            if esc != 114u8 && esc != 110u8 && esc != 99u8 && esc != 92u8 {
+                fail .InvalidHeaderEscape { at: i }
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+}
+
+/// Incrementally scan the next STOMP 1.2 frame or heart-beat EOL at the front of `buf`
+/// with zero heap allocations.
+///
+/// Handles:
+/// - Leading heart-beat EOLs (`\n` -> `Heartbeat { len: 1 }`, `\r\n` -> `Heartbeat { len: 2 }`).
+/// - Both LF (`\n`) and CRLF (`\r\n`) line endings, rejecting bare `\r`.
+/// - All 15 official STOMP 1.2 commands, UTF-8 header validation, and header escaping rules
+///   (exempting `CONNECT` and `CONNECTED`).
+/// - Binary NUL-safe bodies via `content-length` (first `content-length` header wins) and
+///   NUL-terminated bodies when `content-length` is absent.
+/// - Zero-allocation verification under `@budget(max_heap_allocs: 0)`.
+pub fn next_stomp_frame(buf: [u8]) -> StompScan {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        return .Incomplete
+    }
+
+    // 1. Heart-beat EOL at front of stream ('\n' or '\r\n')
+    let b0: u8 = buf[0u64]
+    if b0 == 10u8 {
+        return .Heartbeat { len: 1u64 }
+    }
+    if b0 == 13u8 {
+        if n == 1u64 {
+            return .Incomplete
+        }
+        if buf[1u64] == 10u8 {
+            return .Heartbeat { len: 2u64 }
+        }
+        return .Invalid(.InvalidEol { at: 0u64 })
+    }
+
+    // 2. Scan command line (longest valid STOMP 1.2 command is "UNSUBSCRIBE", 11 bytes)
+    let cmd_end: u64 = 0u64
+    while cmd_end < n && buf[cmd_end] != 10u8 && buf[cmd_end] != 13u8 {
+        if buf[cmd_end] == 0u8 || cmd_end >= 11u64 {
+            return .Invalid(.UnknownCommand)
+        }
+        cmd_end += 1u64
+    }
+    if cmd_end >= n {
+        return .Incomplete
+    }
+    let pos: u64 = if buf[cmd_end] == 13u8 {
+        if cmd_end + 1u64 >= n {
+            return .Incomplete
+        }
+        if buf[cmd_end + 1u64] != 10u8 {
+            return .Invalid(.InvalidEol { at: cmd_end })
+        }
+        cmd_end + 2u64
+    } else {
+        cmd_end + 1u64
+    }
+
+    let cmd: StompCommand = match try parse_stomp_command_range(buf, 0u64, cmd_end) {
+        .Ok(c) => c,
+        .Err(e) => return .Invalid(e),
+    }
+    let escapes: bool = cmd.escapes_headers()
+
+    // 3. Scan headers until blank line EOL
+    let has_cl: bool = false
+    let content_length: u64 = 0u64
+    let body_start: u64 = 0u64
+
+    loop {
+        if pos >= n {
+            return .Incomplete
+        }
+        if buf[pos] == 10u8 {
+            body_start = pos + 1u64
+            break
+        }
+        if buf[pos] == 13u8 {
+            if pos + 1u64 >= n {
+                return .Incomplete
+            }
+            if buf[pos + 1u64] != 10u8 {
+                return .Invalid(.InvalidEol { at: pos })
+            }
+            body_start = pos + 2u64
+            break
+        }
+
+        let line_end: u64 = pos
+        while line_end < n && buf[line_end] != 10u8 && buf[line_end] != 13u8 {
+            line_end += 1u64
+        }
+        if line_end >= n {
+            return .Incomplete
+        }
+        let next_pos: u64 = if buf[line_end] == 13u8 {
+            if line_end + 1u64 >= n {
+                return .Incomplete
+            }
+            if buf[line_end + 1u64] != 10u8 {
+                return .Invalid(.InvalidEol { at: line_end })
+            }
+            line_end + 2u64
+        } else {
+            line_end + 1u64
+        }
+
+        match try validate_stomp_utf8_range(buf, pos, line_end) {
+            .Ok(_) => {},
+            .Err(e) => return .Invalid(e),
+        }
+
+        // Locate first ':' separating header-name and header-value
+        let colon: u64 = pos
+        while colon < line_end && buf[colon] != 58u8 {
+            colon += 1u64
+        }
+        if colon == pos || colon >= line_end {
+            return .Invalid(.InvalidHeader { at: pos })
+        }
+
+        match try validate_header_segment(buf, pos, colon, escapes, false) {
+            .Ok(_) => {},
+            .Err(e) => return .Invalid(e),
+        }
+        match try validate_header_segment(buf, colon + 1u64, line_end, escapes, !escapes) {
+            .Ok(_) => {},
+            .Err(e) => return .Invalid(e),
+        }
+
+        // Track first `content-length` header (per STOMP 1.2 repeated-header rule)
+        if !has_cl && slice_range_eq(buf, pos, colon, "content-length") {
+            match try parse_content_length_range(buf, colon + 1u64, line_end) {
+                .Ok(cl) => {
+                    has_cl = true
+                    content_length = cl
+                },
+                .Err(e) => return .Invalid(e),
+            }
+        }
+
+        pos = next_pos
+    }
+
+    // 4. Locate end of body + terminating NUL (0x00)
+    if has_cl {
+        if !cmd.allows_body() && content_length > 0u64 {
+            return .Invalid(.UnexpectedBody)
+        }
+        let body_end: u64 = body_start + content_length
+        let total_len: u64 = body_end + 1u64
+        if n < total_len {
+            return .Incomplete
+        }
+        if buf[body_end] != 0u8 {
+            return .Invalid(.MissingNullTerminator { at: body_end })
+        }
+        return .Complete { command: cmd, body_start, body_end, total_len }
+    }
+
+    let k: u64 = body_start
+    while k < n && buf[k] != 0u8 {
+        k += 1u64
+    }
+    if k >= n {
+        return .Incomplete
+    }
+    if !cmd.allows_body() && k > body_start {
+        return .Invalid(.UnexpectedBody)
+    }
+    .Complete { command: cmd, body_start, body_end: k, total_len: k + 1u64 }
+}
+
+/// Unescape a validated STOMP 1.2 header slice `buf[start..end]` into an owned `str`.
+priv fn decode_header_segment(buf: [u8], start: u64, end: u64, escapes: bool) -> str fails { StompError } {
+    if !escapes {
+        return std.text.from_utf8_slice(buf[start..end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let b: u8 = buf[i]
+        if b == 92u8 {
+            if i + 1u64 >= end {
+                fail .InvalidHeaderEscape { at: i }
+            }
+            let esc: u8 = buf[i + 1u64]
+            match esc {
+                114u8 => out.push_byte(13u8), // \r -> CR
+                110u8 => out.push_byte(10u8), // \n -> LF
+                99u8 => out.push_byte(58u8),  // \c -> :
+                92u8 => out.push_byte(92u8),  // \\ -> \
+                _ => fail .InvalidHeaderEscape { at: i },
+            }
+            i += 2u64
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+    }
+}
+
+/// Parse one complete STOMP 1.2 frame from the front of `buf`, returning `(StompFrame, bytes_consumed)`.
+/// Fails `StompError.Empty` on empty input, `StompError.Incomplete` if incomplete (or if `buf` begins with a heart-beat EOL — use `next_stomp_frame` or `parse_stomp_stream` to consume heart-beats).
+pub fn parse_stomp_frame(buf: [u8]) -> (StompFrame, u64) fails { StompError } {
+    if buf.is_empty() {
+        fail .Empty
+    }
+    let scan: StompScan = next_stomp_frame(buf)
+    let (cmd, body_start, body_end, total_len): (StompCommand, u64, u64, u64) = match scan {
+        .Incomplete => fail .Incomplete,
+        .Heartbeat { .. } => fail .UnknownCommand,
+        .Invalid(e) => fail e,
+        .Complete { command, body_start, body_end, total_len } => (command, body_start, body_end, total_len),
+    }
+
+    let escapes: bool = cmd.escapes_headers()
+
+    // Skip command line EOL (already validated by next_stomp_frame)
+    let pos: u64 = 0u64
+    while buf[pos] != 10u8 {
+        pos += 1u64
+    }
+    pos += 1u64
+
+    let headers: Vec<StompHeader> = Vec.new<StompHeader>()
+    loop {
+        if buf[pos] == 10u8 {
+            break
+        }
+        if buf[pos] == 13u8 {
+            break
+        }
+        let line_end: u64 = pos
+        while buf[line_end] != 10u8 && buf[line_end] != 13u8 {
+            line_end += 1u64
+        }
+        let next_pos: u64 = if buf[line_end] == 13u8 { line_end + 2u64 } else { line_end + 1u64 }
+
+        let colon: u64 = pos
+        while buf[colon] != 58u8 {
+            colon += 1u64
+        }
+
+        let key: str = decode_header_segment(buf, pos, colon, escapes)?
+        let value: str = decode_header_segment(buf, colon + 1u64, line_end, escapes)?
+        headers.push(StompHeader { key, value })
+        pos = next_pos
+    }
+
+    let body_len: u64 = body_end - body_start
+    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
+    body_buf.push_bytes(buf[body_start..body_end])
+    let body: Vec<u8> = std.bytes.Bytes.into_vec(move body_buf)
+
+    (StompFrame { command: cmd, headers, body }, total_len)
+}
+
+/// Parse exactly one STOMP 1.2 frame from `buf`, allowing optional trailing `*(EOL)` per STOMP 1.2 BNF
+/// and failing `StompError.TrailingBytes` if non-EOL bytes follow the frame.
+pub fn parse_stomp_frame_exact(buf: [u8]) -> StompFrame fails { StompError } {
+    let (frame, consumed): (StompFrame, u64) = parse_stomp_frame(buf)?
+    let pos: u64 = consumed
+    let n: u64 = buf.len()
+    while pos < n {
+        if buf[pos] == 10u8 {
+            pos += 1u64
+        } else if buf[pos] == 13u8 {
+            if pos + 1u64 < n && buf[pos + 1u64] == 10u8 {
+                pos += 2u64
+            } else {
+                fail .InvalidEol { at: pos }
+            }
+        } else {
+            fail .TrailingBytes { at: pos }
+        }
+    }
+    frame
+}
+
+/// Decoded item from a STOMP 1.2 byte stream: either a heart-beat EOL or a complete frame.
+@derive(Eq, Show)
+pub enum StompStreamEvent {
+    /// A heart-beat EOL (`\n` or `\r\n`) received between or before frames.
+    Heartbeat,
+    /// A complete STOMP 1.2 frame.
+    Frame(StompFrame),
+}
+
+/// Decode all complete STOMP 1.2 frames and heart-beats available in `buf`, stopping cleanly before
+/// any incomplete trailing frame and returning `(events, total_bytes_consumed)`.
+pub fn parse_stomp_stream(buf: [u8]) -> (Vec<StompStreamEvent>, u64) fails { StompError } {
+    let events: Vec<StompStreamEvent> = Vec.new<StompStreamEvent>()
+    let pos: u64 = 0u64
+    let n: u64 = buf.len()
+    while pos < n {
+        let slice: [u8] = buf[pos..n]
+        match next_stomp_frame(slice) {
+            .Incomplete => break,
+            .Invalid(e) => fail e,
+            .Heartbeat { len } => {
+                events.push(.Heartbeat)
+                pos += len
+            },
+            .Complete { .. } => {
+                let (frame, consumed): (StompFrame, u64) = parse_stomp_frame(slice)?
+                events.push(.Frame(frame))
+                pos += consumed
+            },
+        }
+    }
+    (events, pos)
+}
+
+/// Encode a STOMP 1.2 header key or value into `out`, applying STOMP 1.2 escaping when `escapes == true`.
+priv fn encode_header_segment(mut out: std.bytes.Bytes, s: str, escapes: bool, is_key: bool) fails { StompError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if is_key && n == 0u64 {
+        fail .InvalidHeader { at: 0u64 }
+    }
+    validate_stomp_utf8_range(bytes, 0u64, n)?
+    for i in 0u64..n {
+        let b: u8 = bytes[i]
+        if b == 0u8 {
+            fail .InvalidHeader { at: i }
+        }
+        if escapes {
+            match b {
+                13u8 => {
+                    out.push_byte(92u8)
+                    out.push_byte(114u8)
+                },
+                10u8 => {
+                    out.push_byte(92u8)
+                    out.push_byte(110u8)
+                },
+                58u8 => {
+                    out.push_byte(92u8)
+                    out.push_byte(99u8)
+                },
+                92u8 => {
+                    out.push_byte(92u8)
+                    out.push_byte(92u8)
+                },
+                _ => out.push_byte(b),
+            }
+        } else {
+            // CONNECT / CONNECTED: no escaping; CR and LF are forbidden, and ':' is forbidden in keys
+            if b == 13u8 || b == 10u8 || (is_key && b == 58u8) {
+                fail .InvalidHeader { at: i }
+            }
+            out.push_byte(b)
+        }
+    }
+}
+
+/// Return `true` iff `body` contains at least one embedded NUL (`0x00`) byte.
+@inline
+priv fn bytes_contain_nul(body: [u8]) -> bool {
+    for i in 0u64..body.len() {
+        if body[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// Encode `frame` into `out` in canonical STOMP 1.2 wire format.
+///
+/// - Automatically emits `content-length:<body.len()>` when `body` contains embedded `0x00` bytes
+///   or when `always_content_length == true` (unless the frame already provides a `content-length` header,
+///   in which case the existing first `content-length` header is verified to equal `body.len()`).
+/// - Applies STOMP 1.2 escaping (`\r`, `\n`, `\c`, `\\`) for all frames except `CONNECT` and `CONNECTED`.
+pub fn encode_stomp_frame_into(mut out: std.bytes.Bytes, frame: StompFrame, always_content_length: bool) fails { StompError } {
+    let body_len: u64 = frame.body.len()
+    if !frame.command.allows_body() && body_len > 0u64 {
+        fail .UnexpectedBody
+    }
+    if body_len > MAX_STOMP_CONTENT_LENGTH {
+        fail .InvalidContentLength { at: 0u64 }
+    }
+
+    let escapes: bool = frame.command.escapes_headers()
+
+    // Check whether a `content-length` header is already present (first wins)
+    let has_cl: bool = false
+    for h in frame.headers {
+        if !has_cl && h.key == "content-length" {
+            let val_bytes: [u8] = h.value
+            let declared: u64 = parse_content_length_range(val_bytes, 0u64, val_bytes.len())?
+            if declared != body_len {
+                fail .ContentLengthMismatch { declared, actual: body_len }
+            }
+            has_cl = true
+        }
+    }
+
+    // Command line
+    out.push_str(frame.command.as_str())
+    out.push_byte(10u8)
+
+    // User-supplied headers
+    for h in frame.headers {
+        encode_header_segment(mut out, h.key, escapes, true)?
+        out.push_byte(58u8)
+        encode_header_segment(mut out, h.value, escapes, false)?
+        out.push_byte(10u8)
+    }
+
+    // Emit content-length automatically when body contains NUL bytes or explicit mode is requested
+    let needs_cl: bool = !has_cl && (bytes_contain_nul(frame.body) || (always_content_length && frame.command.allows_body()))
+    if needs_cl {
+        out.push_str("content-length:")
+        out.push_u64(body_len)
+        out.push_byte(10u8)
+    }
+
+    // Blank line separating headers and body
+    out.push_byte(10u8)
+
+    // Body + mandatory NUL terminator
+    out.push_bytes(frame.body)
+    out.push_byte(0u8)
+}
+
+/// Encode `frame` to a fresh `Vec<u8>`, emitting `content-length` automatically when the body contains NUL bytes.
+pub fn encode_stomp_frame(frame: StompFrame) -> Vec<u8> fails { StompError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_stomp_frame_into(mut out, frame, false)?
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Encode `frame` to a fresh `Vec<u8>` with explicit control over whether `content-length` is always emitted
+/// on body-capable frames (`SEND`, `MESSAGE`, `ERROR`).
+pub fn encode_stomp_frame_with_content_length(frame: StompFrame, always_content_length: bool) -> Vec<u8> fails { StompError } {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    encode_stomp_frame_into(mut out, frame, always_content_length)?
+    std.bytes.Bytes.into_vec(move out)
+}

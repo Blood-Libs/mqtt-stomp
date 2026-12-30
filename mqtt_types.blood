@@ -1,0 +1,522 @@
+/// Core data structures for OASIS MQTT v3.1.1 & v5.0:
+/// `ProtocolVersion`, `QoS`, `RetainHandling`, `ReasonCode` (all v3.1.1 & v5.0 codes),
+/// and all 15 official Control Packet types.
+namespace mqtt_stomp
+
+/// MQTT wire protocol version (`V3_1_1` = level 4, `V5_0` = level 5).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum ProtocolVersion {
+    /// OASIS MQTT Version 3.1.1 (Protocol Level `4`).
+    V3_1_1,
+    /// OASIS MQTT Version 5.0 (Protocol Level `5`).
+    V5_0,
+}
+
+/// Convert `ProtocolVersion` to its wire protocol level byte (`4` or `5`).
+@inline
+pub fn ProtocolVersion.to_u8(v: ProtocolVersion) -> u8 {
+    match v {
+        .V3_1_1 => 4u8,
+        .V5_0 => 5u8,
+    }
+}
+
+/// Decode a wire protocol level byte (`4` or `5`), rejecting unsupported levels.
+@inline
+pub fn ProtocolVersion.from_u8(level: u8) -> ProtocolVersion fails { MqttError } {
+    match level {
+        4u8 => .V3_1_1,
+        5u8 => .V5_0,
+        _ => fail .UnsupportedProtocolVersion { level },
+    }
+}
+
+/// MQTT Quality of Service level (`0`, `1`, or `2`; `3` is strictly rejected).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum QoS {
+    /// `0` — At most once delivery.
+    AtMostOnce,
+    /// `1` — At least once delivery.
+    AtLeastOnce,
+    /// `2` — Exactly once delivery.
+    ExactlyOnce,
+}
+
+/// Encode `QoS` to its 2-bit wire representation (`0`, `1`, or `2`).
+@inline
+pub fn QoS.to_u8(q: QoS) -> u8 {
+    match q {
+        .AtMostOnce => 0u8,
+        .AtLeastOnce => 1u8,
+        .ExactlyOnce => 2u8,
+    }
+}
+
+/// Decode a 2-bit wire QoS value (`0..=2`), rejecting `3` and any value `> 2`.
+@inline
+pub fn QoS.from_u8(raw: u8) -> QoS fails { MqttError } {
+    match raw {
+        0u8 => .AtMostOnce,
+        1u8 => .AtLeastOnce,
+        2u8 => .ExactlyOnce,
+        _ => fail .InvalidQoS { raw },
+    }
+}
+
+/// MQTT 5.0 Subscription Options Retain Handling field (bits 5..4, §3.8.3.1).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum RetainHandling {
+    /// `0` — Send retained messages at the time of the subscribe.
+    SendAtSubscribe,
+    /// `1` — Send retained messages at subscribe only if the subscription does not currently exist.
+    SendAtSubscribeIfNotExists,
+    /// `2` — Do not send retained messages at the time of the subscribe.
+    DoNotSend,
+}
+
+/// Encode `RetainHandling` to its 2-bit wire value (`0`, `1`, or `2`).
+@inline
+pub fn RetainHandling.to_u8(rh: RetainHandling) -> u8 {
+    match rh {
+        .SendAtSubscribe => 0u8,
+        .SendAtSubscribeIfNotExists => 1u8,
+        .DoNotSend => 2u8,
+    }
+}
+
+/// Decode a 2-bit Retain Handling value (`0..=2`), rejecting reserved `3`.
+@inline
+pub fn RetainHandling.from_u8(raw: u8) -> RetainHandling fails { MqttError } {
+    match raw {
+        0u8 => .SendAtSubscribe,
+        1u8 => .SendAtSubscribeIfNotExists,
+        2u8 => .DoNotSend,
+        _ => fail .InvalidSubscriptionOptions { raw },
+    }
+}
+
+/// MQTT v3.1.1 Return Code / MQTT v5.0 Reason Code (1-byte wire value, OASIS MQTT 5.0 Table 2-6).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ReasonCode {
+    /// Raw 1-byte wire reason/return code.
+    pub code: u8,
+}
+
+/// Construct a `ReasonCode` from its raw wire byte.
+@inline
+pub fn ReasonCode.from_u8(code: u8) -> ReasonCode {
+    ReasonCode { code }
+}
+
+/// Return `true` iff `rc` represents a failure code (`>= 0x80` in MQTT v5.0, or `!= 0x00` in v3.1.1 CONNACK).
+@inline
+pub fn ReasonCode.is_error(rc: ReasonCode, version: ProtocolVersion, packet_type: PacketType) -> bool {
+    if version is .V3_1_1 && packet_type is .ConnAck {
+        rc.code != 0u8
+    } else {
+        rc.code >= 0x80u8
+    }
+}
+
+// --- Named MQTT Reason / Return Code Constants ---
+
+/// `0x00` — Success / Normal disconnection / Granted QoS 0 / v3.1.1 Connection Accepted.
+pub const RC_SUCCESS: ReasonCode = ReasonCode { code: 0x00u8 }
+/// `0x01` — Granted QoS 1 (SUBACK) / v3.1.1 Unacceptable Protocol Version (CONNACK).
+pub const RC_GRANTED_QOS_1: ReasonCode = ReasonCode { code: 0x01u8 }
+/// `0x02` — Granted QoS 2 (SUBACK) / v3.1.1 Identifier Rejected (CONNACK).
+pub const RC_GRANTED_QOS_2: ReasonCode = ReasonCode { code: 0x02u8 }
+/// `0x01` — v3.1.1 CONNACK: Unacceptable Protocol Version.
+pub const RC_V3_UNACCEPTABLE_PROTOCOL_VERSION: ReasonCode = ReasonCode { code: 0x01u8 }
+/// `0x02` — v3.1.1 CONNACK: Identifier Rejected.
+pub const RC_V3_IDENTIFIER_REJECTED: ReasonCode = ReasonCode { code: 0x02u8 }
+/// `0x03` — v3.1.1 CONNACK: Server Unavailable.
+pub const RC_V3_SERVER_UNAVAILABLE: ReasonCode = ReasonCode { code: 0x03u8 }
+/// `0x04` — v3.1.1 CONNACK: Bad User Name or Password.
+pub const RC_V3_BAD_USER_NAME_OR_PASSWORD: ReasonCode = ReasonCode { code: 0x04u8 }
+/// `0x05` — v3.1.1 CONNACK: Not Authorized.
+pub const RC_V3_NOT_AUTHORIZED: ReasonCode = ReasonCode { code: 0x05u8 }
+/// `0x04` — MQTT 5.0 DISCONNECT: Disconnect with Will Message.
+pub const RC_DISCONNECT_WITH_WILL_MESSAGE: ReasonCode = ReasonCode { code: 0x04u8 }
+/// `0x10` — MQTT 5.0 PUBACK/PUBREC: No matching subscribers.
+pub const RC_NO_MATCHING_SUBSCRIBERS: ReasonCode = ReasonCode { code: 0x10u8 }
+/// `0x11` — MQTT 5.0 UNSUBACK: No subscription existed.
+pub const RC_NO_SUBSCRIPTION_EXISTED: ReasonCode = ReasonCode { code: 0x11u8 }
+/// `0x18` — MQTT 5.0 AUTH: Continue authentication.
+pub const RC_CONTINUE_AUTHENTICATION: ReasonCode = ReasonCode { code: 0x18u8 }
+/// `0x19` — MQTT 5.0 AUTH: Re-authenticate.
+pub const RC_RE_AUTHENTICATE: ReasonCode = ReasonCode { code: 0x19u8 }
+/// `0x80` — Unspecified error (also v3.1.1 SUBACK Failure).
+pub const RC_UNSPECIFIED_ERROR: ReasonCode = ReasonCode { code: 0x80u8 }
+/// `0x81` — Malformed Packet.
+pub const RC_MALFORMED_PACKET: ReasonCode = ReasonCode { code: 0x81u8 }
+/// `0x82` — Protocol Error.
+pub const RC_PROTOCOL_ERROR: ReasonCode = ReasonCode { code: 0x82u8 }
+/// `0x83` — Implementation specific error.
+pub const RC_IMPLEMENTATION_SPECIFIC_ERROR: ReasonCode = ReasonCode { code: 0x83u8 }
+/// `0x84` — Unsupported Protocol Version.
+pub const RC_UNSUPPORTED_PROTOCOL_VERSION: ReasonCode = ReasonCode { code: 0x84u8 }
+/// `0x85` — Client Identifier not valid.
+pub const RC_CLIENT_IDENTIFIER_NOT_VALID: ReasonCode = ReasonCode { code: 0x85u8 }
+/// `0x86` — Bad User Name or Password.
+pub const RC_BAD_USER_NAME_OR_PASSWORD: ReasonCode = ReasonCode { code: 0x86u8 }
+/// `0x87` — Not authorized.
+pub const RC_NOT_AUTHORIZED: ReasonCode = ReasonCode { code: 0x87u8 }
+/// `0x88` — Server unavailable.
+pub const RC_SERVER_UNAVAILABLE: ReasonCode = ReasonCode { code: 0x88u8 }
+/// `0x89` — Server busy.
+pub const RC_SERVER_BUSY: ReasonCode = ReasonCode { code: 0x89u8 }
+/// `0x8A` — Banned.
+pub const RC_BANNED: ReasonCode = ReasonCode { code: 0x8Au8 }
+/// `0x8B` — Server shutting down.
+pub const RC_SERVER_SHUTTING_DOWN: ReasonCode = ReasonCode { code: 0x8Bu8 }
+/// `0x8C` — Bad authentication method.
+pub const RC_BAD_AUTHENTICATION_METHOD: ReasonCode = ReasonCode { code: 0x8Cu8 }
+/// `0x8D` — Keep Alive timeout.
+pub const RC_KEEP_ALIVE_TIMEOUT: ReasonCode = ReasonCode { code: 0x8Du8 }
+/// `0x8E` — Session taken over.
+pub const RC_SESSION_TAKEN_OVER: ReasonCode = ReasonCode { code: 0x8Eu8 }
+/// `0x8F` — Topic Filter invalid.
+pub const RC_TOPIC_FILTER_INVALID: ReasonCode = ReasonCode { code: 0x8Fu8 }
+/// `0x90` — Topic Name invalid.
+pub const RC_TOPIC_NAME_INVALID: ReasonCode = ReasonCode { code: 0x90u8 }
+/// `0x91` — Packet Identifier in use.
+pub const RC_PACKET_IDENTIFIER_IN_USE: ReasonCode = ReasonCode { code: 0x91u8 }
+/// `0x92` — Packet Identifier not found.
+pub const RC_PACKET_IDENTIFIER_NOT_FOUND: ReasonCode = ReasonCode { code: 0x92u8 }
+/// `0x93` — Receive Maximum exceeded.
+pub const RC_RECEIVE_MAXIMUM_EXCEEDED: ReasonCode = ReasonCode { code: 0x93u8 }
+/// `0x94` — Topic Alias invalid.
+pub const RC_TOPIC_ALIAS_INVALID: ReasonCode = ReasonCode { code: 0x94u8 }
+/// `0x95` — Packet too large.
+pub const RC_PACKET_TOO_LARGE: ReasonCode = ReasonCode { code: 0x95u8 }
+/// `0x96` — Message rate too high.
+pub const RC_MESSAGE_RATE_TOO_HIGH: ReasonCode = ReasonCode { code: 0x96u8 }
+/// `0x97` — Quota exceeded.
+pub const RC_QUOTA_EXCEEDED: ReasonCode = ReasonCode { code: 0x97u8 }
+/// `0x98` — Administrative action.
+pub const RC_ADMINISTRATIVE_ACTION: ReasonCode = ReasonCode { code: 0x98u8 }
+/// `0x99` — Payload format invalid.
+pub const RC_PAYLOAD_FORMAT_INVALID: ReasonCode = ReasonCode { code: 0x99u8 }
+/// `0x9A` — Retain not supported.
+pub const RC_RETAIN_NOT_SUPPORTED: ReasonCode = ReasonCode { code: 0x9Au8 }
+/// `0x9B` — QoS not supported.
+pub const RC_QOS_NOT_SUPPORTED: ReasonCode = ReasonCode { code: 0x9Bu8 }
+/// `0x9C` — Use another server.
+pub const RC_USE_ANOTHER_SERVER: ReasonCode = ReasonCode { code: 0x9Cu8 }
+/// `0x9D` — Server moved.
+pub const RC_SERVER_MOVED: ReasonCode = ReasonCode { code: 0x9Du8 }
+/// `0x9E` — Shared Subscriptions not supported.
+pub const RC_SHARED_SUBSCRIPTIONS_NOT_SUPPORTED: ReasonCode = ReasonCode { code: 0x9Eu8 }
+/// `0x9F` — Connection rate exceeded.
+pub const RC_CONNECTION_RATE_EXCEEDED: ReasonCode = ReasonCode { code: 0x9Fu8 }
+/// `0xA0` — Maximum connect time.
+pub const RC_MAXIMUM_CONNECT_TIME: ReasonCode = ReasonCode { code: 0xA0u8 }
+/// `0xA1` — Subscription Identifiers not supported.
+pub const RC_SUBSCRIPTION_IDENTIFIERS_NOT_SUPPORTED: ReasonCode = ReasonCode { code: 0xA1u8 }
+/// `0xA2` — Wildcard Subscriptions not supported.
+pub const RC_WILDCARD_SUBSCRIPTIONS_NOT_SUPPORTED: ReasonCode = ReasonCode { code: 0xA2u8 }
+
+/// Check whether `rc` is a legal Reason/Return Code for `(version, packet_type)` per OASIS MQTT v3.1.1 / v5.0.
+pub fn is_valid_reason_code(rc: ReasonCode, version: ProtocolVersion, packet_type: PacketType) -> bool {
+    let c: u8 = rc.code
+    match (version, packet_type) {
+        (.V3_1_1, .ConnAck) => c <= 0x05u8,
+        (.V3_1_1, .SubAck) => c == 0x00u8 || c == 0x01u8 || c == 0x02u8 || c == 0x80u8,
+        (.V3_1_1, _) => c == 0x00u8,
+        (.V5_0, .ConnAck) => match c {
+            0x00u8 | 0x80u8 | 0x81u8 | 0x82u8 | 0x83u8 | 0x84u8 | 0x85u8 | 0x86u8
+            | 0x87u8 | 0x88u8 | 0x89u8 | 0x8Au8 | 0x8Cu8 | 0x90u8 | 0x95u8 | 0x97u8
+            | 0x99u8 | 0x9Au8 | 0x9Bu8 | 0x9Cu8 | 0x9Du8 | 0x9Fu8 => true,
+            _ => false,
+        },
+        (.V5_0, .PubAck) | (.V5_0, .PubRec) => match c {
+            0x00u8 | 0x10u8 | 0x80u8 | 0x83u8 | 0x87u8 | 0x90u8 | 0x91u8 | 0x97u8 | 0x99u8 => true,
+            _ => false,
+        },
+        (.V5_0, .PubRel) | (.V5_0, .PubComp) => c == 0x00u8 || c == 0x92u8,
+        (.V5_0, .SubAck) => match c {
+            0x00u8 | 0x01u8 | 0x02u8 | 0x80u8 | 0x83u8 | 0x87u8 | 0x8Fu8 | 0x91u8
+            | 0x97u8 | 0x9Eu8 | 0xA1u8 | 0xA2u8 => true,
+            _ => false,
+        },
+        (.V5_0, .UnsubAck) => match c {
+            0x00u8 | 0x11u8 | 0x80u8 | 0x83u8 | 0x87u8 | 0x8Fu8 | 0x91u8 => true,
+            _ => false,
+        },
+        (.V5_0, .Disconnect) => match c {
+            0x00u8 | 0x04u8 | 0x80u8 | 0x81u8 | 0x82u8 | 0x83u8 | 0x87u8 | 0x89u8
+            | 0x8Bu8 | 0x8Du8 | 0x8Eu8 | 0x8Fu8 | 0x90u8 | 0x93u8 | 0x94u8 | 0x95u8
+            | 0x96u8 | 0x97u8 | 0x98u8 | 0x99u8 | 0x9Au8 | 0x9Bu8 | 0x9Cu8 | 0x9Du8
+            | 0x9Eu8 | 0x9Fu8 | 0xA0u8 | 0xA1u8 | 0xA2u8 => true,
+            _ => false,
+        },
+        (.V5_0, .Auth) => c == 0x00u8 || c == 0x18u8 || c == 0x19u8,
+        (.V5_0, _) => c == 0x00u8,
+    }
+}
+
+/// Validate `rc` for `(version, packet_type)`, failing `MqttError.InvalidReasonCode` if illegal.
+@inline
+pub fn validate_reason_code(rc: ReasonCode, version: ProtocolVersion, packet_type: PacketType) fails { MqttError } {
+    if !is_valid_reason_code(rc, version, packet_type) {
+        fail .InvalidReasonCode { code: rc.code }
+    }
+}
+
+// --- All 15 Official MQTT Control Packet Structures ---
+
+/// Last Will and Testament message carried inside `ConnectPacket`.
+@derive(Eq, Show)
+pub struct LastWill {
+    /// Non-empty MQTT Topic Name (wildcards `+` and `#` forbidden).
+    pub topic: str,
+    /// Arbitrary binary Will Payload (`<= 65535` bytes).
+    pub payload: Vec<u8>,
+    /// Will QoS (`0`, `1`, or `2`).
+    pub qos: QoS,
+    /// Whether the Will Message is published as a retained message.
+    pub retain: bool,
+    /// MQTT 5.0 Will Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `CONNECT` (packet type 1) — Client request to connect to Server.
+@derive(Eq, Show)
+pub struct ConnectPacket {
+    /// Wire protocol version (`V3_1_1` or `V5_0`).
+    pub version: ProtocolVersion,
+    /// Client Identifier (may be empty if broker assigns one).
+    pub client_id: str,
+    /// Clean Start (v5.0) / Clean Session (v3.1.1) flag.
+    pub clean_start: bool,
+    /// Keep Alive interval in seconds.
+    pub keep_alive: u16,
+    /// Optional Last Will and Testament message.
+    pub will: Option<LastWill>,
+    /// Optional UTF-8 User Name.
+    pub username: Option<str>,
+    /// Optional binary Password (in v3.1.1 requires `username` to be `.Some`).
+    pub password: Option<Vec<u8>>,
+    /// MQTT 5.0 CONNECT Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `CONNACK` (packet type 2) — Server acknowledgment of `CONNECT`.
+@derive(Eq, Show)
+pub struct ConnAckPacket {
+    /// Session Present flag (must be `false` if `reason_code != 0x00`).
+    pub session_present: bool,
+    /// Connect Return Code (v3.1.1) or Connect Reason Code (v5.0).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 CONNACK Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `PUBLISH` (packet type 3) — Application message delivery.
+@derive(Eq, Show)
+pub struct PublishPacket {
+    /// Duplicate delivery flag (MUST be `false` when `qos` is `AtMostOnce`).
+    pub dup: bool,
+    /// Quality of Service (`AtMostOnce`, `AtLeastOnce`, or `ExactlyOnce`).
+    pub qos: QoS,
+    /// Retain flag.
+    pub retain: bool,
+    /// Topic Name (may be empty ONLY in MQTT v5.0 when a non-zero `TopicAlias` property is present).
+    pub topic: str,
+    /// Packet Identifier (`.None` for QoS 0; `.Some(id)` with `id != 0` for QoS 1 / QoS 2).
+    pub packet_id: Option<u16>,
+    /// MQTT 5.0 PUBLISH Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+    /// Application message payload bytes.
+    pub payload: Vec<u8>,
+}
+
+/// `PUBACK` (packet type 4) — QoS 1 Publish Acknowledgment.
+@derive(Eq, Show)
+pub struct PubAckPacket {
+    /// Non-zero Packet Identifier of the acknowledged `PUBLISH`.
+    pub packet_id: u16,
+    /// MQTT 5.0 Reason Code (always `0x00` in v3.1.1; omitted compactly in v5.0 when `0x00` and no properties).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 PUBACK Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `PUBREC` (packet type 5) — QoS 2 Publish Received (part 1).
+@derive(Eq, Show)
+pub struct PubRecPacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 Reason Code (omitted compactly in v5.0 when `0x00` and no properties).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 PUBREC Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `PUBREL` (packet type 6) — QoS 2 Publish Release (part 2; fixed flags MUST be `0b0010`).
+@derive(Eq, Show)
+pub struct PubRelPacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 Reason Code (omitted compactly in v5.0 when `0x00` and no properties).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 PUBREL Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `PUBCOMP` (packet type 7) — QoS 2 Publish Complete (part 3).
+@derive(Eq, Show)
+pub struct PubCompPacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 Reason Code (omitted compactly in v5.0 when `0x00` and no properties).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 PUBCOMP Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// A single topic filter + subscription options entry inside `SubscribePacket`.
+@derive(Eq, Show)
+pub struct Subscription {
+    /// Valid MQTT Topic Filter (may use `+`, `#`, or MQTT 5.0 `$share/{ShareName}/{filter}`).
+    pub filter: str,
+    /// Maximum QoS requested.
+    pub qos: QoS,
+    /// MQTT 5.0 No Local option (must be `false` in v3.1.1 and on shared subscriptions).
+    pub no_local: bool,
+    /// MQTT 5.0 Retain As Published option (must be `false` in v3.1.1).
+    pub retain_as_published: bool,
+    /// MQTT 5.0 Retain Handling option (must be `SendAtSubscribe` in v3.1.1).
+    pub retain_handling: RetainHandling,
+}
+
+/// Construct a basic subscription with default MQTT 5.0 options (`no_local: false`, `retain_as_published: false`, `retain_handling: SendAtSubscribe`).
+pub fn Subscription.new(filter: str, qos: QoS) -> Subscription {
+    Subscription {
+        filter: filter.clone(),
+        qos,
+        no_local: false,
+        retain_as_published: false,
+        retain_handling: .SendAtSubscribe,
+    }
+}
+
+/// `SUBSCRIBE` (packet type 8; fixed flags MUST be `0b0010`) — Client subscribe request.
+@derive(Eq, Show)
+pub struct SubscribePacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 SUBSCRIBE Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+    /// Non-empty list of requested subscriptions.
+    pub subscriptions: Vec<Subscription>,
+}
+
+/// `SUBACK` (packet type 9) — Server subscribe acknowledgment.
+@derive(Eq, Show)
+pub struct SubAckPacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 SUBACK Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+    /// Non-empty list of per-subscription reason/return codes.
+    pub reason_codes: Vec<ReasonCode>,
+}
+
+/// `UNSUBSCRIBE` (packet type 10; fixed flags MUST be `0b0010`) — Client unsubscribe request.
+@derive(Eq, Show)
+pub struct UnsubscribePacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 UNSUBSCRIBE Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+    /// Non-empty list of valid Topic Filters to remove.
+    pub filters: Vec<str>,
+}
+
+/// `UNSUBACK` (packet type 11) — Server unsubscribe acknowledgment.
+@derive(Eq, Show)
+pub struct UnsubAckPacket {
+    /// Non-zero Packet Identifier.
+    pub packet_id: u16,
+    /// MQTT 5.0 UNSUBACK Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+    /// Per-filter reason codes (empty in MQTT v3.1.1; non-empty in MQTT v5.0).
+    pub reason_codes: Vec<ReasonCode>,
+}
+
+/// `DISCONNECT` (packet type 14) — Disconnect notification.
+@derive(Eq, Show)
+pub struct DisconnectPacket {
+    /// Disconnect Reason Code (always `0x00` in v3.1.1; omitted compactly in v5.0 when `0x00` and no properties).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 DISCONNECT Properties (must be empty in MQTT v3.1.1).
+    pub properties: MqttProperties,
+}
+
+/// `AUTH` (packet type 15, MQTT v5.0 only) — Enhanced authentication exchange.
+@derive(Eq, Show)
+pub struct AuthPacket {
+    /// Authenticate Reason Code (`0x00` Success, `0x18` ContinueAuthentication, `0x19` ReAuthenticate).
+    pub reason_code: ReasonCode,
+    /// MQTT 5.0 AUTH Properties.
+    pub properties: MqttProperties,
+}
+
+/// Unified sum type covering all 15 official OASIS MQTT v3.1.1 & v5.0 Control Packets.
+@derive(Eq, Show)
+pub enum MqttPacket {
+    /// `CONNECT` (1).
+    Connect(ConnectPacket),
+    /// `CONNACK` (2).
+    ConnAck(ConnAckPacket),
+    /// `PUBLISH` (3).
+    Publish(PublishPacket),
+    /// `PUBACK` (4).
+    PubAck(PubAckPacket),
+    /// `PUBREC` (5).
+    PubRec(PubRecPacket),
+    /// `PUBREL` (6).
+    PubRel(PubRelPacket),
+    /// `PUBCOMP` (7).
+    PubComp(PubCompPacket),
+    /// `SUBSCRIBE` (8).
+    Subscribe(SubscribePacket),
+    /// `SUBACK` (9).
+    SubAck(SubAckPacket),
+    /// `UNSUBSCRIBE` (10).
+    Unsubscribe(UnsubscribePacket),
+    /// `UNSUBACK` (11).
+    UnsubAck(UnsubAckPacket),
+    /// `PINGREQ` (12).
+    PingReq,
+    /// `PINGRESP` (13).
+    PingResp,
+    /// `DISCONNECT` (14).
+    Disconnect(DisconnectPacket),
+    /// `AUTH` (15, MQTT v5.0 only).
+    Auth(AuthPacket),
+}
+
+/// Return the `PacketType` corresponding to `pkt`.
+@inline
+pub fn MqttPacket.packet_type(pkt: MqttPacket) -> PacketType {
+    match pkt {
+        .Connect(_) => .Connect,
+        .ConnAck(_) => .ConnAck,
+        .Publish(_) => .Publish,
+        .PubAck(_) => .PubAck,
+        .PubRec(_) => .PubRec,
+        .PubRel(_) => .PubRel,
+        .PubComp(_) => .PubComp,
+        .Subscribe(_) => .Subscribe,
+        .SubAck(_) => .SubAck,
+        .Unsubscribe(_) => .Unsubscribe,
+        .UnsubAck(_) => .UnsubAck,
+        .PingReq => .PingReq,
+        .PingResp => .PingResp,
+        .Disconnect(_) => .Disconnect,
+        .Auth(_) => .Auth,
+    }
+}

@@ -1,0 +1,667 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` proofs for `peek_mqtt_packet`,
+/// `is_valid_topic_name`, `is_valid_topic_filter`, `topic_matches`, and `next_stomp_frame`,
+/// plus `std.Tape` property tests (MQTT v3.1.1 & v5.0 all-packets roundtrip, byte-by-byte
+/// incremental stream slicing, STOMP 1.2 arbitrary headers/NUL-binary roundtrip, topic
+/// matcher algebraic invariants, and trap-free arbitrary `[u8]` fuzzing of both codecs).
+namespace mqtt_stomp
+
+// --- Zero-Allocation `@budget(max_heap_allocs: 0)` Proofs ---
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mqtt_peek_and_varint(
+    conn_wire: [u8],
+    pub_wire: [u8],
+    sub_wire: [u8],
+    ping_wire: [u8],
+    bad_flags: [u8],
+    overlong_vbi: [u8],
+    long_vbi: [u8],
+) -> bool {
+    let s1: PacketScan = peek_mqtt_packet(conn_wire)
+    let s2: PacketScan = peek_mqtt_packet(pub_wire)
+    let s3: PacketScan = peek_mqtt_packet(sub_wire)
+    let s4: PacketScan = peek_mqtt_packet(ping_wire)
+    let s_inc: PacketScan = peek_mqtt_packet(pub_wire[0u64..pub_wire.len() - 1u64])
+    let s_empty: PacketScan = peek_mqtt_packet(conn_wire[0u64..0u64])
+    let s_bad_flags: PacketScan = peek_mqtt_packet(bad_flags)
+    let s_overlong: PacketScan = peek_mqtt_packet(overlong_vbi)
+    let s_long: PacketScan = peek_mqtt_packet(long_vbi)
+    let v_ok: bool = validate_mqtt_utf8("sensors/temp-01/são-paulo")
+    let v_bad: bool = !validate_mqtt_utf8("bad\nctrl")
+
+    (s1 is .Complete { packet_type: .Connect, .. })
+        && (s2 is .Complete { packet_type: .Publish, .. })
+        && (s3 is .Complete { packet_type: .Subscribe, flags: 0x02u8, .. })
+        && (s4 is .Complete { packet_type: .PingReq, total_len: 2u64, .. })
+        && (s_inc is .Incomplete)
+        && (s_empty is .Incomplete)
+        && (s_bad_flags is .Invalid(.InvalidHeaderFlags { .. }))
+        && (s_overlong is .Invalid(.OverlongVarint { .. }))
+        && (s_long is .Invalid(.MalformedVarint { .. }))
+        && v_ok
+        && v_bad
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_mqtt_topic_matcher() -> bool {
+    let ok1: bool = is_valid_topic_name("sport/tennis/player1/score/wimbledon")
+    let ok2: bool = !is_valid_topic_name("sport/+/player1")
+    let ok3: bool = !is_valid_topic_name("")
+    let ok4: bool = is_valid_topic_filter("sport/tennis/player1/#")
+    let ok5: bool = is_valid_topic_filter("$$share/group1/sensors/+/temp")
+    let ok6: bool = !is_valid_topic_filter("sport/tennis/#/ranking")
+    let ok7: bool = !is_valid_topic_filter("$$share/group1/")
+    let ok8: bool = is_shared_subscription("$$share/group1/sensors/+/temp")
+    let ok9: bool = topic_matches("sport/tennis/player1/#", "sport/tennis/player1")
+    let ok10: bool = topic_matches("sport/+/player1", "sport/tennis/player1")
+    let ok11: bool = topic_matches("+/+", "/")
+    let ok12: bool = topic_matches("/+", "/finance")
+    let ok13: bool = !topic_matches("#", "$$SYS/monitor/Clients")
+    let ok14: bool = !topic_matches("+/monitor/Clients", "$$SYS/monitor/Clients")
+    let ok15: bool = topic_matches("$$SYS/#", "$$SYS/monitor/Clients")
+    let ok16: bool = topic_matches("$$SYS/monitor/+", "$$SYS/monitor/Clients")
+    let ok17: bool = topic_matches("$$share/group1/sensors/+/temp", "sensors/room42/temp")
+    let ok18: bool = !topic_matches("$$share/group1/#", "$$SYS/broker/load")
+
+    ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10
+        && ok11 && ok12 && ok13 && ok14 && ok15 && ok16 && ok17 && ok18
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_stomp_scanner(
+    send_bin_wire: [u8],
+    conn_wire: [u8],
+    bad_esc_wire: [u8],
+    bad_nul_wire: [u8],
+) -> bool {
+    let hb1: StompScan = next_stomp_frame("\n")
+    let hb2: StompScan = next_stomp_frame("\r\n")
+    let hb_inc: StompScan = next_stomp_frame("\r")
+    let s1: StompScan = next_stomp_frame(send_bin_wire)
+    let s2: StompScan = next_stomp_frame(conn_wire)
+    let s_inc: StompScan = next_stomp_frame(send_bin_wire[0u64..send_bin_wire.len() - 1u64])
+    let s_esc: StompScan = next_stomp_frame(bad_esc_wire)
+    let s_nul: StompScan = next_stomp_frame(bad_nul_wire)
+    let s_unk: StompScan = next_stomp_frame("INVALID\n\n\0")
+
+    (hb1 == .Heartbeat { len: 1u64 })
+        && (hb2 == .Heartbeat { len: 2u64 })
+        && (hb_inc == .Incomplete)
+        && (s1 is .Complete { command: .Send, .. })
+        && (s2 is .Complete { command: .Connect, .. })
+        && (s_inc == .Incomplete)
+        && (s_esc is .Invalid(.InvalidHeaderEscape { .. }))
+        && (s_nul is .Invalid(.MissingNullTerminator { .. }))
+        && (s_unk == .Invalid(.UnknownCommand))
+}
+
+test "budget: peek_mqtt_packet, topic validators/matcher, and next_stomp_frame execute with 0 heap allocs" {
+    let conn_wire: Vec<u8> = encode_mqtt_packet(.Connect(ConnectPacket {
+        version: .V5_0,
+        client_id: "zero-alloc",
+        clean_start: true,
+        keep_alive: 60u16,
+        will: .None,
+        username: .None,
+        password: .None,
+        properties: MqttProperties.empty(),
+    }), .V5_0)?
+    let pub_wire: Vec<u8> = encode_mqtt_packet(.Publish(PublishPacket {
+        dup: false,
+        qos: .AtLeastOnce,
+        retain: false,
+        topic: "a/b/c",
+        packet_id: .Some(1u16),
+        properties: MqttProperties.empty(),
+        payload: [1u8, 2u8, 3u8, 4u8],
+    }), .V5_0)?
+    let sub_wire: Vec<u8> = encode_mqtt_packet(.Subscribe(SubscribePacket {
+        packet_id: 2u16,
+        properties: MqttProperties.empty(),
+        subscriptions: [Subscription.new("sensors/#", .AtLeastOnce)],
+    }), .V5_0)?
+    let ping_wire: Vec<u8> = [0xC0u8, 0x00u8]
+    let bad_flags: Vec<u8> = [0x80u8, 0x02u8, 0x00u8, 0x01u8]
+    let overlong_vbi: Vec<u8> = [0x30u8, 0x80u8, 0x00u8]
+    let long_vbi: Vec<u8> = [0x30u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x01u8]
+
+    assert zero_alloc_mqtt_peek_and_varint(conn_wire, pub_wire, sub_wire, ping_wire, bad_flags, overlong_vbi, long_vbi)
+    assert zero_alloc_mqtt_topic_matcher()
+
+    let send_f: StompFrame = StompFrame.new(.Send)
+    send_f.push_header("destination", "/queue/bin:1")
+    send_f.body = [0x00u8, 0x41u8, 0x00u8, 0x42u8]
+    let send_bin_wire: Vec<u8> = encode_stomp_frame(send_f)?
+    let conn_stomp_wire: [u8] = "CONNECT\naccept-version:1.2\nhost:local:1\n\n\0"
+    let bad_esc_wire: [u8] = "SEND\ndestination:/q\nk:bad\\z\n\n\0"
+    let bad_nul_wire: [u8] = "SEND\ncontent-length:2\n\nabX"
+
+    assert zero_alloc_stomp_scanner(send_bin_wire, conn_stomp_wire, bad_esc_wire, bad_nul_wire)
+}
+
+// --- `std.Tape` Generators ---
+
+priv fn draw_ascii_str(mut t: std.Tape, alpha: [u8], min_len: u64, max_extra: u64) -> str {
+    let n: u64 = min_len + t.pick(max_extra + 1u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    for _ in 0u64..n {
+        out.push_byte(alpha[t.pick(alpha.len())])
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    for _ in 0u64..n {
+        out.push(t.pick(256u64).to_u8())
+    }
+    out
+}
+
+priv fn draw_qos(mut t: std.Tape) -> QoS {
+    match t.pick(3u64) {
+        0u64 => .AtMostOnce,
+        1u64 => .AtLeastOnce,
+        _ => .ExactlyOnce,
+    }
+}
+
+priv fn draw_nonzero_u16(mut t: std.Tape) -> u16 {
+    (1u64 + t.pick(65535u64)).to_u16()
+}
+
+priv fn draw_topic_name(mut t: std.Tape) -> str {
+    let alpha: [u8] = "abc012_-"
+    let levels: u64 = 1u64 + t.pick(4u64)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..levels {
+        if i > 0u64 { out.push_byte(47u8) }
+        let seg: str = draw_ascii_str(mut t, alpha, 1u64, 5u64)
+        out.push_str(seg)
+    }
+    out.to_str() ?? "a"
+}
+
+priv fn draw_topic_filter(mut t: std.Tape, allow_shared: bool) -> str {
+    let alpha: [u8] = "abc012_-"
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if allow_shared && t.pick(4u64) == 0u64 {
+        out.push_str("$$share/")
+        out.push_str(draw_ascii_str(mut t, alpha, 1u64, 5u64))
+        out.push_byte(47u8)
+    }
+    let levels: u64 = 1u64 + t.pick(4u64)
+    for i in 0u64..levels {
+        if i > 0u64 { out.push_byte(47u8) }
+        let kind: u64 = t.pick(6u64)
+        if kind == 0u64 && i + 1u64 == levels {
+            out.push_byte(35u8) // '#'
+        } else if kind == 1u64 {
+            out.push_byte(43u8) // '+'
+        } else {
+            out.push_str(draw_ascii_str(mut t, alpha, 1u64, 4u64))
+        }
+    }
+    out.to_str() ?? "#"
+}
+
+priv fn verify_mqtt_roundtrip_and_slicing(pkt: MqttPacket, version: ProtocolVersion) fails { MqttError } {
+    let wire: Vec<u8> = encode_mqtt_packet(pkt, version)?
+    assert wire.len() >= 2u64
+
+    // Byte-by-byte stream slicing: every proper prefix MUST return Incomplete!
+    for cut in 0u64..wire.len() {
+        let scan: PacketScan = peek_mqtt_packet(wire.view_of()[0u64..cut])
+        assert scan == .Incomplete
+    }
+
+    // Full wire MUST return Complete with exact total_len == wire.len()
+    let full_scan: PacketScan = peek_mqtt_packet(wire)
+    if full_scan is .Complete { packet_type, total_len, .. } {
+        assert packet_type == pkt.packet_type()
+        assert total_len == wire.len()
+    } else {
+        assert false
+    }
+
+    let decoded: MqttPacket = decode_mqtt_packet_exact(wire, version)?
+    assert decoded == pkt
+    // Canonical re-encoding is byte-for-byte identical
+    assert encode_mqtt_packet(decoded, version)? == wire
+}
+
+// --- Property Tests ---
+
+test "property: MQTT v3.1.1 all packets lossless roundtrip + byte-by-byte stream slicing" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = "abcXYZ012_-. "
+    let v3_suback_rcs: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x80u8]
+
+    for i in 0u64..28u64 {
+        let kind: u64 = i % 14u64
+        let pkt: MqttPacket = match kind {
+            0u64 => {
+                let has_will: bool = t.pick(2u64) == 1u64
+                let has_user: bool = t.pick(2u64) == 1u64
+                let has_pass: bool = has_user && (t.pick(2u64) == 1u64)
+                .Connect(ConnectPacket {
+                    version: .V3_1_1,
+                    client_id: draw_ascii_str(mut t, alpha, 0u64, 12u64),
+                    clean_start: t.pick(2u64) == 1u64,
+                    keep_alive: t.pick(65536u64).to_u16(),
+                    will: if has_will {
+                        .Some(LastWill {
+                            topic: draw_topic_name(mut t),
+                            payload: draw_bytes(mut t, 20u64),
+                            qos: draw_qos(mut t),
+                            retain: t.pick(2u64) == 1u64,
+                            properties: MqttProperties.empty(),
+                        })
+                    } else { .None },
+                    username: if has_user { .Some(draw_ascii_str(mut t, alpha, 1u64, 8u64)) } else { .None },
+                    password: if has_pass { .Some(draw_bytes(mut t, 12u64)) } else { .None },
+                    properties: MqttProperties.empty(),
+                })
+            },
+            1u64 => {
+                let rc: u8 = t.pick(6u64).to_u8()
+                .ConnAck(ConnAckPacket {
+                    session_present: rc == 0u8 && (t.pick(2u64) == 1u64),
+                    reason_code: ReasonCode.from_u8(rc),
+                    properties: MqttProperties.empty(),
+                })
+            },
+            2u64 => {
+                let q: QoS = draw_qos(mut t)
+                .Publish(PublishPacket {
+                    dup: !(q is .AtMostOnce) && (t.pick(2u64) == 1u64),
+                    qos: q,
+                    retain: t.pick(2u64) == 1u64,
+                    topic: draw_topic_name(mut t),
+                    packet_id: if q is .AtMostOnce { .None } else { .Some(draw_nonzero_u16(mut t)) },
+                    properties: MqttProperties.empty(),
+                    payload: draw_bytes(mut t, 32u64),
+                })
+            },
+            3u64 => .PubAck(PubAckPacket { packet_id: draw_nonzero_u16(mut t), reason_code: RC_SUCCESS, properties: MqttProperties.empty() }),
+            4u64 => .PubRec(PubRecPacket { packet_id: draw_nonzero_u16(mut t), reason_code: RC_SUCCESS, properties: MqttProperties.empty() }),
+            5u64 => .PubRel(PubRelPacket { packet_id: draw_nonzero_u16(mut t), reason_code: RC_SUCCESS, properties: MqttProperties.empty() }),
+            6u64 => .PubComp(PubCompPacket { packet_id: draw_nonzero_u16(mut t), reason_code: RC_SUCCESS, properties: MqttProperties.empty() }),
+            7u64 => {
+                let cnt: u64 = 1u64 + t.pick(4u64)
+                let subs: Vec<Subscription> = Vec.new<Subscription>()
+                for _ in 0u64..cnt {
+                    subs.push(Subscription.new(draw_topic_filter(mut t, false), draw_qos(mut t)))
+                }
+                .Subscribe(SubscribePacket {
+                    packet_id: draw_nonzero_u16(mut t),
+                    properties: MqttProperties.empty(),
+                    subscriptions: subs,
+                })
+            },
+            8u64 => {
+                let cnt: u64 = 1u64 + t.pick(4u64)
+                let rcs: Vec<ReasonCode> = Vec.new<ReasonCode>()
+                for _ in 0u64..cnt {
+                    rcs.push(ReasonCode.from_u8(v3_suback_rcs[t.pick(4u64)]))
+                }
+                .SubAck(SubAckPacket {
+                    packet_id: draw_nonzero_u16(mut t),
+                    properties: MqttProperties.empty(),
+                    reason_codes: rcs,
+                })
+            },
+            9u64 => {
+                let cnt: u64 = 1u64 + t.pick(3u64)
+                let fs: Vec<str> = Vec.new<str>()
+                for _ in 0u64..cnt {
+                    fs.push(draw_topic_filter(mut t, false))
+                }
+                .Unsubscribe(UnsubscribePacket {
+                    packet_id: draw_nonzero_u16(mut t),
+                    properties: MqttProperties.empty(),
+                    filters: fs,
+                })
+            },
+            10u64 => .UnsubAck(UnsubAckPacket {
+                packet_id: draw_nonzero_u16(mut t),
+                properties: MqttProperties.empty(),
+                reason_codes: [],
+            }),
+            11u64 => .PingReq,
+            12u64 => .PingResp,
+            _ => .Disconnect(DisconnectPacket { reason_code: RC_SUCCESS, properties: MqttProperties.empty() }),
+        }
+        verify_mqtt_roundtrip_and_slicing(pkt, .V3_1_1)?
+    }
+}
+
+test "property: MQTT v5.0 all 15 packets + properties lossless roundtrip + byte-by-byte stream slicing" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = "abcXYZ012_-. "
+    let puback_rcs: Vec<u8> = [0x00u8, 0x10u8, 0x80u8, 0x87u8, 0x99u8]
+    let pubrel_rcs: Vec<u8> = [0x00u8, 0x92u8]
+    let suback_rcs: Vec<u8> = [0x00u8, 0x01u8, 0x02u8, 0x80u8, 0x8Fu8, 0x9Eu8]
+    let unsuback_rcs: Vec<u8> = [0x00u8, 0x11u8, 0x87u8]
+    let disc_rcs: Vec<u8> = [0x00u8, 0x04u8, 0x82u8, 0x8Bu8, 0x9Cu8]
+    let auth_rcs: Vec<u8> = [0x00u8, 0x18u8, 0x19u8]
+
+    for i in 0u64..30u64 {
+        let kind: u64 = i % 15u64
+        let pkt: MqttPacket = match kind {
+            0u64 => {
+                let cp: MqttProperties = MqttProperties.empty()
+                if t.pick(2u64) == 1u64 { cp.push(.SessionExpiryInterval(t.pick(86400u64).to_u32())) }
+                if t.pick(2u64) == 1u64 { cp.push(.ReceiveMaximum(draw_nonzero_u16(mut t))) }
+                if t.pick(2u64) == 1u64 { cp.push(.MaximumPacketSize(1u32 + t.pick(1_000_000u64).to_u32())) }
+                if t.pick(2u64) == 1u64 { cp.push(.RequestProblemInfo(t.pick(2u64) == 1u64)) }
+                let up_n: u64 = t.pick(3u64)
+                for _ in 0u64..up_n {
+                    cp.push_user_property(draw_ascii_str(mut t, alpha, 1u64, 5u64), draw_ascii_str(mut t, alpha, 0u64, 8u64))
+                }
+                let has_will: bool = t.pick(2u64) == 1u64
+                let will_opt: Option<LastWill> = if has_will {
+                    let wp: MqttProperties = MqttProperties.empty()
+                    if t.pick(2u64) == 1u64 { wp.push(.WillDelayInterval(t.pick(300u64).to_u32())) }
+                    if t.pick(2u64) == 1u64 { wp.push(.ContentType("application/json")) }
+                    .Some(LastWill {
+                        topic: draw_topic_name(mut t),
+                        payload: draw_bytes(mut t, 16u64),
+                        qos: draw_qos(mut t),
+                        retain: t.pick(2u64) == 1u64,
+                        properties: wp,
+                    })
+                } else { .None }
+                .Connect(ConnectPacket {
+                    version: .V5_0,
+                    client_id: draw_ascii_str(mut t, alpha, 0u64, 10u64),
+                    clean_start: t.pick(2u64) == 1u64,
+                    keep_alive: t.pick(65536u64).to_u16(),
+                    will: will_opt,
+                    username: if t.pick(2u64) == 1u64 { .Some(draw_ascii_str(mut t, alpha, 1u64, 6u64)) } else { .None },
+                    password: if t.pick(2u64) == 1u64 { .Some(draw_bytes(mut t, 10u64)) } else { .None },
+                    properties: cp,
+                })
+            },
+            1u64 => {
+                let sp: bool = t.pick(2u64) == 1u64
+                let rc: ReasonCode = if sp { RC_SUCCESS } else if t.pick(2u64) == 0u64 { RC_SUCCESS } else { RC_NOT_AUTHORIZED }
+                let cap: MqttProperties = MqttProperties.empty()
+                if t.pick(2u64) == 1u64 { cap.push(.MaximumQoS(t.pick(2u64).to_u8())) }
+                if t.pick(2u64) == 1u64 { cap.push(.RetainAvailable(t.pick(2u64) == 1u64)) }
+                if t.pick(2u64) == 1u64 { cap.push(.ReasonString(draw_ascii_str(mut t, alpha, 1u64, 8u64))) }
+                .ConnAck(ConnAckPacket { session_present: sp, reason_code: rc, properties: cap })
+            },
+            2u64 => {
+                let q: QoS = draw_qos(mut t)
+                let pp: MqttProperties = MqttProperties.empty()
+                let use_alias_empty: bool = t.pick(4u64) == 0u64
+                if use_alias_empty || t.pick(2u64) == 1u64 {
+                    pp.push(.TopicAlias(draw_nonzero_u16(mut t)))
+                }
+                if t.pick(2u64) == 1u64 { pp.push(.PayloadFormatIndicator(t.pick(2u64).to_u8())) }
+                if t.pick(2u64) == 1u64 { pp.push(.ResponseTopic(draw_topic_name(mut t))) }
+                let sid_n: u64 = t.pick(3u64)
+                for _ in 0u64..sid_n {
+                    pp.push(.SubscriptionIdentifier(1u32 + t.pick(100_000u64).to_u32()))
+                }
+                if t.pick(2u64) == 1u64 { pp.push_user_property("k", draw_ascii_str(mut t, alpha, 0u64, 6u64)) }
+                .Publish(PublishPacket {
+                    dup: !(q is .AtMostOnce) && (t.pick(2u64) == 1u64),
+                    qos: q,
+                    retain: t.pick(2u64) == 1u64,
+                    topic: if use_alias_empty { "" } else { draw_topic_name(mut t) },
+                    packet_id: if q is .AtMostOnce { .None } else { .Some(draw_nonzero_u16(mut t)) },
+                    properties: pp,
+                    payload: draw_bytes(mut t, 24u64),
+                })
+            },
+            3u64 => {
+                let ap: MqttProperties = MqttProperties.empty()
+                if t.pick(3u64) == 0u64 { ap.push(.ReasonString(draw_ascii_str(mut t, alpha, 1u64, 6u64))) }
+                .PubAck(PubAckPacket {
+                    packet_id: draw_nonzero_u16(mut t),
+                    reason_code: ReasonCode.from_u8(puback_rcs[t.pick(puback_rcs.len())]),
+                    properties: ap,
+                })
+            },
+            4u64 => {
+                let ap: MqttProperties = MqttProperties.empty()
+                if t.pick(3u64) == 0u64 { ap.push_user_property("p", "r") }
+                .PubRec(PubRecPacket {
+                    packet_id: draw_nonzero_u16(mut t),
+                    reason_code: ReasonCode.from_u8(puback_rcs[t.pick(puback_rcs.len())]),
+                    properties: ap,
+                })
+            },
+            5u64 => .PubRel(PubRelPacket {
+                packet_id: draw_nonzero_u16(mut t),
+                reason_code: ReasonCode.from_u8(pubrel_rcs[t.pick(pubrel_rcs.len())]),
+                properties: MqttProperties.empty(),
+            }),
+            6u64 => .PubComp(PubCompPacket {
+                packet_id: draw_nonzero_u16(mut t),
+                reason_code: ReasonCode.from_u8(pubrel_rcs[t.pick(pubrel_rcs.len())]),
+                properties: MqttProperties.empty(),
+            }),
+            7u64 => {
+                let sp: MqttProperties = MqttProperties.empty()
+                if t.pick(2u64) == 1u64 { sp.push(.SubscriptionIdentifier(1u32 + t.pick(200_000u64).to_u32())) }
+                let cnt: u64 = 1u64 + t.pick(3u64)
+                let subs: Vec<Subscription> = Vec.new<Subscription>()
+                for _ in 0u64..cnt {
+                    let flt: str = draw_topic_filter(mut t, true)
+                    let shared: bool = is_shared_subscription(flt)
+                    let rh: RetainHandling = match t.pick(3u64) {
+                        0u64 => .SendAtSubscribe,
+                        1u64 => .SendAtSubscribeIfNotExists,
+                        _ => .DoNotSend,
+                    }
+                    subs.push(Subscription {
+                        filter: flt,
+                        qos: draw_qos(mut t),
+                        no_local: !shared && (t.pick(2u64) == 1u64),
+                        retain_as_published: t.pick(2u64) == 1u64,
+                        retain_handling: rh,
+                    })
+                }
+                .Subscribe(SubscribePacket { packet_id: draw_nonzero_u16(mut t), properties: sp, subscriptions: subs })
+            },
+            8u64 => {
+                let cnt: u64 = 1u64 + t.pick(3u64)
+                let rcs: Vec<ReasonCode> = Vec.new<ReasonCode>()
+                for _ in 0u64..cnt { rcs.push(ReasonCode.from_u8(suback_rcs[t.pick(suback_rcs.len())])) }
+                .SubAck(SubAckPacket { packet_id: draw_nonzero_u16(mut t), properties: MqttProperties.empty(), reason_codes: rcs })
+            },
+            9u64 => {
+                let cnt: u64 = 1u64 + t.pick(3u64)
+                let fs: Vec<str> = Vec.new<str>()
+                for _ in 0u64..cnt { fs.push(draw_topic_filter(mut t, true)) }
+                .Unsubscribe(UnsubscribePacket { packet_id: draw_nonzero_u16(mut t), properties: MqttProperties.empty(), filters: fs })
+            },
+            10u64 => {
+                let cnt: u64 = 1u64 + t.pick(3u64)
+                let rcs: Vec<ReasonCode> = Vec.new<ReasonCode>()
+                for _ in 0u64..cnt { rcs.push(ReasonCode.from_u8(unsuback_rcs[t.pick(unsuback_rcs.len())])) }
+                .UnsubAck(UnsubAckPacket { packet_id: draw_nonzero_u16(mut t), properties: MqttProperties.empty(), reason_codes: rcs })
+            },
+            11u64 => .PingReq,
+            12u64 => .PingResp,
+            13u64 => {
+                let dp: MqttProperties = MqttProperties.empty()
+                if t.pick(2u64) == 1u64 { dp.push(.ReasonString(draw_ascii_str(mut t, alpha, 1u64, 6u64))) }
+                .Disconnect(DisconnectPacket {
+                    reason_code: ReasonCode.from_u8(disc_rcs[t.pick(disc_rcs.len())]),
+                    properties: dp,
+                })
+            },
+            _ => {
+                let ap: MqttProperties = MqttProperties.empty()
+                if t.pick(2u64) == 1u64 {
+                    ap.push(.AuthMethod("SCRAM"))
+                    if t.pick(2u64) == 1u64 { ap.push(.AuthData(draw_bytes(mut t, 8u64))) }
+                }
+                .Auth(AuthPacket {
+                    reason_code: ReasonCode.from_u8(auth_rcs[t.pick(auth_rcs.len())]),
+                    properties: ap,
+                })
+            },
+        }
+        verify_mqtt_roundtrip_and_slicing(pkt, .V5_0)?
+    }
+}
+
+test "property: STOMP 1.2 lossless roundtrip (arbitrary headers with escapes, NUL binary bodies, byte-by-byte slicing)" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let cmds: Vec<StompCommand> = [
+        .Connect, .Stomp, .Send, .Subscribe, .Unsubscribe,
+        .Begin, .Commit, .Abort, .Ack, .Nack, .Disconnect,
+        .Connected, .Message, .Receipt, .Error,
+    ]
+    let esc_key_alpha: [u8] = "abc012-_:\\\r\n"
+    let esc_val_alpha: [u8] = "abc XYZ 012:\\\r\n/="
+    let raw_key_alpha: [u8] = "abc012-_\\"
+    let raw_val_alpha: [u8] = "abc 012:\\/="
+
+    for i in 0u64..30u64 {
+        let cmd: StompCommand = cmds[i % cmds.len()]
+        let f: StompFrame = StompFrame.new(cmd)
+        let hdr_cnt: u64 = t.pick(5u64)
+        let escapes: bool = cmd.escapes_headers()
+
+        for _ in 0u64..hdr_cnt {
+            let k: str = if escapes {
+                "h${draw_ascii_str(mut t, esc_key_alpha, 1u64, 6u64)}"
+            } else {
+                "h${draw_ascii_str(mut t, raw_key_alpha, 1u64, 6u64)}"
+            }
+            let v: str = if escapes {
+                draw_ascii_str(mut t, esc_val_alpha, 0u64, 12u64)
+            } else {
+                draw_ascii_str(mut t, raw_val_alpha, 0u64, 12u64)
+            }
+            f.push_header(move k, move v)
+        }
+
+        if cmd.allows_body() {
+            let body: Vec<u8> = draw_bytes(mut t, 24u64)
+            // Frequently inject embedded NUL bytes to stress content-length framing
+            if body.len() > 0u64 && t.pick(2u64) == 1u64 {
+                let idx: u64 = t.pick(body.len())
+                body[idx] = 0u8
+            }
+            f.body = body
+        }
+
+        let explicit_cl: bool = t.pick(2u64) == 1u64
+        let wire: Vec<u8> = encode_stomp_frame_with_content_length(f, explicit_cl)?
+
+        // Byte-by-byte stream slicing: every proper prefix MUST return Incomplete!
+        for cut in 0u64..wire.len() {
+            assert next_stomp_frame(wire.view_of()[0u64..cut]) == .Incomplete
+        }
+        let full_scan: StompScan = next_stomp_frame(wire)
+        if full_scan is .Complete { command, total_len, .. } {
+            assert command == cmd
+            assert total_len == wire.len()
+        } else {
+            assert false
+        }
+
+        let decoded: StompFrame = parse_stomp_frame_exact(wire)?
+        assert decoded.command == f.command
+        assert decoded.body == f.body
+        // All original headers must match in order (auto-appended content-length may sit at the end)
+        assert decoded.headers.len() >= f.headers.len()
+        for hi in 0u64..f.headers.len() {
+            assert decoded.headers[hi] == f.headers[hi]
+        }
+        // Re-encoding the decoded frame is strictly idempotent
+        let wire2: Vec<u8> = encode_stomp_frame(decoded)?
+        assert wire2 == wire
+    }
+}
+
+test "property: MQTT topic matching algebraic invariants" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let alpha: [u8] = "abc012"
+    for _ in 0u64..40u64 {
+        let topic: str = draw_topic_name(mut t)
+        let filter: str = draw_topic_filter(mut t, false)
+        let share_name: str = draw_ascii_str(mut t, alpha, 1u64, 5u64)
+        let shared: str = "$$share/${share_name}/${filter}"
+
+        // Reflexivity for valid topic names
+        assert is_valid_topic_name(topic)
+        assert topic_matches(topic, topic)
+        // '#' matches every non-'$' topic
+        assert topic_matches("#", topic)
+        // Shared subscription matches iff underlying filter matches
+        assert is_valid_topic_filter(shared)
+        assert topic_matches(shared, topic) == topic_matches(filter, topic)
+        // '$'-prefixed topic never matches leading '+' or '#'
+        let sys_topic: str = "$$${topic}"
+        assert !topic_matches("#", sys_topic)
+        assert !topic_matches("+", sys_topic)
+        assert topic_matches(sys_topic, sys_topic)
+    }
+}
+
+test "property: trap-free arbitrary byte fuzzing of MQTT (v3.1.1 & v5.0) and STOMP 1.2 codecs" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mqtt_ok_count: u64 = 0u64
+    let stomp_ok_count: u64 = 0u64
+    let checked_count: u64 = 0u64
+
+    for _ in 0u64..80u64 {
+        let raw: Vec<u8> = draw_bytes(mut t, 48u64)
+
+        // 1. MQTT fuzzing: peek + decode v3.1.1 + decode v5.0 + decode_connect + stream
+        let mscan: PacketScan = peek_mqtt_packet(raw)
+        let r3: Result<(MqttPacket, u64), MqttError> = try decode_mqtt_packet(raw, .V3_1_1)
+        let r5: Result<(MqttPacket, u64), MqttError> = try decode_mqtt_packet(raw, .V5_0)
+        let _rc: Result<(ConnectPacket, u64), MqttError> = try decode_connect_packet(raw)
+        let _rs: Result<(Vec<MqttPacket>, u64), MqttError> = try decode_mqtt_stream(raw, .V5_0)
+
+        // Unconditional consistency invariants between peek_mqtt_packet and full decoders
+        let peek_complete: bool = mscan is .Complete { .. }
+        assert peek_complete || (r3.is_err() && r5.is_err())
+
+        if r3 is .Ok((p3, _)) {
+            let re3: Vec<u8> = encode_mqtt_packet(p3, .V3_1_1)?
+            assert decode_mqtt_packet_exact(re3, .V3_1_1)? == p3
+            mqtt_ok_count += 1u64
+        }
+        if r5 is .Ok((p5, _)) {
+            let re5: Vec<u8> = encode_mqtt_packet(p5, .V5_0)?
+            assert decode_mqtt_packet_exact(re5, .V5_0)? == p5
+            mqtt_ok_count += 1u64
+        }
+
+        // 2. STOMP fuzzing: next_stomp_frame + parse_stomp_frame + parse_stomp_stream
+        let sscan: StompScan = next_stomp_frame(raw)
+        let sf: Result<(StompFrame, u64), StompError> = try parse_stomp_frame(raw)
+        let _ss: Result<(Vec<StompStreamEvent>, u64), StompError> = try parse_stomp_stream(raw)
+
+        let stomp_complete: bool = sscan is .Complete { .. }
+        assert stomp_complete || sf.is_err()
+
+        if sf is .Ok((frame, consumed)) {
+            assert sscan is .Complete { .. }
+            if sscan is .Complete { total_len, .. } {
+                assert consumed == total_len
+            }
+            let re_stomp: Vec<u8> = encode_stomp_frame(frame)?
+            let reparsed: StompFrame = parse_stomp_frame_exact(re_stomp)?
+            assert reparsed.command == frame.command
+            assert reparsed.body == frame.body
+            stomp_ok_count += 1u64
+        }
+        checked_count += 1u64
+    }
+
+    assert checked_count == 80u64
+    assert mqtt_ok_count <= 160u64
+    assert stomp_ok_count <= 80u64
+}

@@ -1,0 +1,151 @@
+/// Error types for OASIS MQTT v3.1.1 / v5.0 wire framing, packet codecs, properties,
+/// and STOMP 1.2 sans-I/O frame parsing and encoding.
+namespace mqtt_stomp
+
+/// Errors returned while scanning, validating, decoding, or encoding MQTT v3.1.1 / v5.0 packets.
+@derive(Copy, Eq, Show)
+pub enum MqttError {
+    /// Input buffer ended before a complete packet, varint, or field could be read.
+    Incomplete,
+    /// Fixed-header packet type nibble is reserved (`0`) or unrecognized.
+    InvalidPacketType { pub raw: u8 },
+    /// Fixed-header flags violate OASIS MQTT §2.1.3 or §3.3.1 (e.g. `PUBREL`/`SUBSCRIBE`/`UNSUBSCRIBE` require `0b0010`, `PUBLISH` forbids `QoS == 3` or `DUP && QoS == 0`).
+    InvalidHeaderFlags { pub packet_type: u8, pub flags: u8 },
+    /// Variable Byte Integer exceeds 4 bytes (continuation bit set on 4th byte).
+    MalformedVarint { pub at: u64 },
+    /// Variable Byte Integer uses a non-minimal (overlong) encoding (trailing `0x00` byte).
+    OverlongVarint { pub at: u64 },
+    /// Variable Byte Integer value exceeds the MQTT maximum (`268_435_455`).
+    VarintOutOfRange { pub value: u32 },
+    /// Remaining Length does not match the packet structure (`expected` vs `found`).
+    InvalidRemainingLength { pub expected: u64, pub found: u64 },
+    /// Extra unconsumed bytes follow a decoded packet in exact-mode decoding.
+    TrailingBytes { pub expected: u64, pub found: u64 },
+    /// CONNECT variable header protocol name is not `"MQTT"`.
+    InvalidProtocolName,
+    /// CONNECT protocol level is not `4` (MQTT v3.1.1) or `5` (MQTT v5.0).
+    UnsupportedProtocolVersion { pub level: u8 },
+    /// Packet protocol version does not match the requested codec version.
+    ProtocolVersionMismatch,
+    /// CONNECT flags byte has reserved bit 0 set or inconsistent Will/Password flags.
+    InvalidConnectFlags { pub flags: u8 },
+    /// CONNACK acknowledge flags byte has reserved bits `7..1` set or `session_present == true` with a non-zero reason code.
+    InvalidConnAckFlags { pub flags: u8 },
+    /// QoS field has the forbidden value `3` (or `> 2`).
+    InvalidQoS { pub raw: u8 },
+    /// Packet Identifier is `0`, missing when required (`QoS >= 1`), or present when forbidden (`QoS == 0`).
+    InvalidPacketId,
+    /// Byte sequence is not valid RFC 3629 UTF-8 at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// UTF-8 string contains a character forbidden by MQTT §1.5.4 (`U+0000`, `U+0001..U+001F`, `U+007F..U+009F`, `U+FDD0..U+FDEF`, or `U+nFFFE`/`U+nFFFF`).
+    ForbiddenUtf8Char { pub codepoint: u32, pub at: u64 },
+    /// UTF-8 encoded string exceeds the 2-byte length limit (`65535` bytes).
+    StringTooLong { pub len: u64 },
+    /// Binary data field exceeds the 2-byte length limit (`65535` bytes).
+    BinaryDataTooLong { pub len: u64 },
+    /// Topic Name is empty, >65535 bytes, invalid UTF-8, or contains wildcard characters (`+` or `#`).
+    InvalidTopicName,
+    /// Topic Filter is empty, >65535 bytes, invalid UTF-8, violates wildcard rules, or has a malformed `$share/{ShareName}/{filter}` prefix.
+    InvalidTopicFilter,
+    /// Subscription Options byte has reserved bits set, `RetainHandling == 3`, v5 bits in v3.1.1, or `no_local` on a shared subscription.
+    InvalidSubscriptionOptions { pub raw: u8 },
+    /// Packet payload list is empty where MQTT requires at least one entry (`SUBSCRIBE`, `SUBACK`, `UNSUBSCRIBE`, or v5 `UNSUBACK`).
+    EmptyPayloadList,
+    /// Reason / Return Code `code` is not permitted for this packet type and MQTT protocol version.
+    InvalidReasonCode { pub code: u8 },
+    /// MQTT 5.0 property identifier is unknown.
+    UnknownPropertyId { pub id: u32 },
+    /// MQTT 5.0 property `id` is not allowed in this packet context (or properties were supplied for MQTT v3.1.1).
+    DisallowedProperty { pub id: u8 },
+    /// Non-repeatable MQTT 5.0 property `id` appeared more than once.
+    DuplicateProperty { pub id: u8 },
+    /// MQTT 5.0 property `id` carries an invalid value (e.g. `0` for `ReceiveMaximum`/`TopicAlias`/`MaximumPacketSize`/`SubscriptionIdentifier`, boolean byte `> 1`, `MaximumQoS > 1`, wildcard in `ResponseTopic`, or `AuthData` without `AuthMethod`).
+    InvalidPropertyValue { pub id: u8 },
+    /// Declared MQTT 5.0 Properties Length does not align with the encoded properties or overflows the packet boundary.
+    PropertyLengthMismatch,
+    /// `AUTH` packet (type 15) is defined only in MQTT v5.0 and is invalid in MQTT v3.1.1.
+    AuthNotSupportedInV3,
+}
+
+/// Format an `MqttError` as a human-readable diagnostic message.
+pub fn MqttError.format(e: MqttError) -> str {
+    match e {
+        .Incomplete => "incomplete MQTT packet or field",
+        .InvalidPacketType { raw } => "invalid MQTT packet type nibble: ${raw}",
+        .InvalidHeaderFlags { packet_type, flags } => "invalid MQTT fixed header flags ${flags} for packet type ${packet_type}",
+        .MalformedVarint { at } => "malformed MQTT variable byte integer (>4 bytes) at byte offset ${at}",
+        .OverlongVarint { at } => "overlong MQTT variable byte integer encoding at byte offset ${at}",
+        .VarintOutOfRange { value } => "MQTT variable byte integer value ${value} exceeds maximum 268435455",
+        .InvalidRemainingLength { expected, found } => "invalid MQTT remaining length: expected ${expected}, found ${found}",
+        .TrailingBytes { expected, found } => "trailing bytes after MQTT packet: consumed ${expected}, buffer has ${found}",
+        .InvalidProtocolName => "invalid MQTT CONNECT protocol name (expected \"MQTT\")",
+        .UnsupportedProtocolVersion { level } => "unsupported MQTT protocol version level ${level} (expected 4 or 5)",
+        .ProtocolVersionMismatch => "MQTT packet version does not match codec protocol version",
+        .InvalidConnectFlags { flags } => "invalid MQTT CONNECT flags byte: ${flags}",
+        .InvalidConnAckFlags { flags } => "invalid MQTT CONNACK acknowledge flags byte: ${flags}",
+        .InvalidQoS { raw } => "invalid MQTT QoS level: ${raw} (expected 0, 1, or 2)",
+        .InvalidPacketId => "invalid MQTT packet identifier (must be non-zero when required and absent for QoS 0)",
+        .InvalidUtf8 { at } => "invalid UTF-8 sequence at byte offset ${at}",
+        .ForbiddenUtf8Char { codepoint, at } => "forbidden MQTT §1.5.4 UTF-8 codepoint ${codepoint} at byte offset ${at}",
+        .StringTooLong { len } => "MQTT UTF-8 string length ${len} exceeds maximum 65535 bytes",
+        .BinaryDataTooLong { len } => "MQTT binary data length ${len} exceeds maximum 65535 bytes",
+        .InvalidTopicName => "invalid MQTT topic name (must be non-empty, <=65535 bytes, valid UTF-8, without '+' or '#')",
+        .InvalidTopicFilter => "invalid MQTT topic filter (wildcards or $$share syntax violated)",
+        .InvalidSubscriptionOptions { raw } => "invalid MQTT subscription options byte: ${raw}",
+        .EmptyPayloadList => "MQTT packet payload list must contain at least one element",
+        .InvalidReasonCode { code } => "invalid MQTT reason/return code ${code} for packet type and protocol version",
+        .UnknownPropertyId { id } => "unknown MQTT 5.0 property identifier: ${id}",
+        .DisallowedProperty { id } => "MQTT 5.0 property ${id} is not permitted in this packet or protocol version",
+        .DuplicateProperty { id } => "non-repeatable MQTT 5.0 property ${id} appeared more than once",
+        .InvalidPropertyValue { id } => "invalid value for MQTT 5.0 property ${id}",
+        .PropertyLengthMismatch => "MQTT 5.0 property block length mismatch or out of bounds",
+        .AuthNotSupportedInV3 => "MQTT AUTH packet (type 15) requires MQTT v5.0",
+    }
+}
+
+/// Errors returned while scanning, parsing, validating, or encoding STOMP 1.2 frames.
+@derive(Copy, Eq, Show)
+pub enum StompError {
+    /// Input buffer is empty.
+    Empty,
+    /// Input buffer ended before a complete STOMP frame or heart-beat EOL could be read.
+    Incomplete,
+    /// Command line does not match any of the official STOMP 1.2 client or server commands.
+    UnknownCommand,
+    /// Bare carriage return (`\r`) not followed by line feed (`\n`) at byte offset `at`.
+    InvalidEol { pub at: u64 },
+    /// Malformed STOMP header line (missing `:`, empty key, forbidden control/colon octet, or embedded NUL) at byte offset `at`.
+    InvalidHeader { pub at: u64 },
+    /// Undefined or truncated STOMP 1.2 header escape sequence at byte offset `at` (only `\r`, `\n`, `\c`, `\\` are valid).
+    InvalidHeaderEscape { pub at: u64 },
+    /// STOMP command or header is not valid UTF-8 at byte offset `at`.
+    InvalidUtf8 { pub at: u64 },
+    /// `content-length` header value is not a valid non-negative decimal integer or exceeds limit at byte offset `at`.
+    InvalidContentLength { pub at: u64 },
+    /// Explicit `content-length` header does not match the actual body byte length.
+    ContentLengthMismatch { pub declared: u64, pub actual: u64 },
+    /// Expected NUL (`0x00`) frame terminator immediately following the `content-length` body at byte offset `at`.
+    MissingNullTerminator { pub at: u64 },
+    /// Non-empty body supplied for a STOMP frame that does not permit a body (only `SEND`, `MESSAGE`, and `ERROR` may carry a body).
+    UnexpectedBody,
+    /// Unexpected non-EOL bytes follow a frame in exact-mode parsing at byte offset `at`.
+    TrailingBytes { pub at: u64 },
+}
+
+/// Format a `StompError` as a human-readable diagnostic message.
+pub fn StompError.format(e: StompError) -> str {
+    match e {
+        .Empty => "STOMP input buffer is empty",
+        .Incomplete => "incomplete STOMP 1.2 frame",
+        .UnknownCommand => "unknown STOMP 1.2 frame command",
+        .InvalidEol { at } => "invalid STOMP 1.2 EOL (bare CR without LF) at byte offset ${at}",
+        .InvalidHeader { at } => "malformed STOMP 1.2 header at byte offset ${at}",
+        .InvalidHeaderEscape { at } => "invalid STOMP 1.2 header escape sequence at byte offset ${at}",
+        .InvalidUtf8 { at } => "invalid UTF-8 in STOMP 1.2 command or header at byte offset ${at}",
+        .InvalidContentLength { at } => "invalid STOMP 1.2 content-length header at byte offset ${at}",
+        .ContentLengthMismatch { declared, actual } => "STOMP content-length header (${declared}) does not match body length (${actual})",
+        .MissingNullTerminator { at } => "expected NUL (0x00) frame terminator at byte offset ${at}",
+        .UnexpectedBody => "body is only permitted on STOMP SEND, MESSAGE, and ERROR frames",
+        .TrailingBytes { at } => "unexpected trailing bytes after STOMP frame at byte offset ${at}",
+    }
+}

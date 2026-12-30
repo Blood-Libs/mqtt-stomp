@@ -1,0 +1,10 @@
+/// Pure Blood OASIS MQTT v3.1.1 & v5.0 binary wire codec, zero-allocation packet framing
+/// and §4.7 topic wildcard matcher, plus STOMP 1.2 sans-I/O frame codec.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// compatible with native targets, the Blood BIR VM, and freestanding `wasm32-unknown-unknown`.
+Package {
+    name: "mqtt_stomp"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}
