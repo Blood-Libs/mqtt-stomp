@@ -1,5 +1,9 @@
 # `mqtt_stomp`
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/mqtt-stomp@v0.2.1 --name mqtt_stomp` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood `v0.0.26` sans-I/O **OASIS MQTT v3.1.1 & v5.0** binary wire codec, zero-allocation **MQTT §4.7 Topic Wildcard Matcher** (with MQTT 5.0 Shared Subscriptions), and **STOMP 1.2** frame codec.
 
 - **Zero capabilities (`caps: []`)**, **0 `unsafe`**, **0 `extern service`**, **0 external dependencies** (Blood `std` only).
@@ -10,7 +14,7 @@ Pure Blood `v0.0.26` sans-I/O **OASIS MQTT v3.1.1 & v5.0** binary wire codec, ze
 ## Installation
 
 ```sh
-blood pkg add github:Blood-Libs/mqtt-stomp@v0.1.0
+blood pkg add github:Blood-Libs/mqtt-stomp@v0.2.1
 ```
 
 ## Quick Examples
@@ -104,6 +108,27 @@ assert parsed.body == [0x00u8, 0xCAu8, 0xFEu8, 0x00u8, 0x42u8]
 - **Sans-I/O wire codecs only:** Deliberately excludes TCP/TLS/WebSocket sockets, broker routing tables, QoS 1/2 in-flight retry state machines, and keep-alive timers so the package remains 100% pure (`caps: []`) and `wasm32-unknown-unknown` compatible.
 - **MQTT 3.1 (MQIsdp level 3) omitted:** Targets the OASIS standards MQTT v3.1.1 (level 4) and MQTT v5.0 (level 5); legacy MQTT 3.1 (`MQIsdp`, level 3) is intentionally rejected.
 - **STOMP 1.2 strict header escaping:** Enforces STOMP 1.2 header escaping (`\r`, `\n`, `\c`, `\\`) on all frames except `CONNECT` and `CONNECTED`; legacy STOMP 1.0 clients sending unescaped colons in `SEND`/`MESSAGE` headers will be rejected with `StompError.InvalidHeader`.
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.1` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `bytes` 1 + `mqttbytes` 0.6.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`16159325807974802525`), ABBA interleaving, and `5×` liveness gates. Full harness and all 100 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 97-mqtt-stomp Benchmark Workload (OASIS MQTT v3.1.1 Binary Wire Stream Decoding)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.123 ms/call | 0.108 ms/call | Rust 1.13× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1616 KiB | 2284 KiB | -29% |
+| **Native ELF binary** (stripped release) | 166.3 KiB | 317.5 KiB | -48% |
+| **Release build time** (cold) | 1.8s | 3.1s | 1.7× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.205 ms/call | 0.168 ms/call | Rust 1.22× faster |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 37.9 KiB / **14.3 KiB** | 36.6 KiB / 13.4 KiB | +7% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 31.1 KiB / **13.6 KiB** | 29.6 KiB / 13.0 KiB | +4% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0` (0.84s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Rust leads **1.13×** natively (`0.123 ms` vs `0.108 ms`) and Rust leads **1.22×** in WASM32 (+4% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -29% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
