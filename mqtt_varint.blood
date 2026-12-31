@@ -163,21 +163,31 @@ pub fn varint_encoded_len(value: u32) -> u64 fails { MqttError } {
 }
 
 /// Append an MQTT Variable Byte Integer (`0..=268_435_455`) to `out`.
+@inline
+@overflow(wrap)
 pub fn encode_varint_into(mut out: std.bytes.Bytes, value: u32) fails { MqttError } {
+    if value <= 127u32 {
+        out.push_byte(value.to_u8())
+        return
+    }
+    if value <= 16_383u32 {
+        out.push_byte((value & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte((value >> 7u32).to_u8())
+        return
+    }
     if value > MQTT_MAX_VARINT {
         fail .VarintOutOfRange { value }
     }
-    let x: u32 = value
-    loop {
-        let b: u8 = (x & 0x7Fu32).to_u8()
-        x = x >> 7u32
-        if x > 0u32 {
-            out.push_byte(b | 0x80u8)
-        } else {
-            out.push_byte(b)
-            break
-        }
+    if value <= 2_097_151u32 {
+        out.push_byte((value & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte(((value >> 7u32) & 0x7Fu32).to_u8() | 0x80u8)
+        out.push_byte((value >> 14u32).to_u8())
+        return
     }
+    out.push_byte((value & 0x7Fu32).to_u8() | 0x80u8)
+    out.push_byte(((value >> 7u32) & 0x7Fu32).to_u8() | 0x80u8)
+    out.push_byte(((value >> 14u32) & 0x7Fu32).to_u8() | 0x80u8)
+    out.push_byte((value >> 21u32).to_u8())
 }
 
 /// Encode `value` (`0..=268_435_455`) as an MQTT Variable Byte Integer into a fresh `Vec<u8>`.
@@ -188,10 +198,9 @@ pub fn encode_varint(value: u32) -> Vec<u8> fails { MqttError } {
     std.bytes.Bytes.into_vec(move out)
 }
 
-/// Decode an MQTT Variable Byte Integer starting at `buf[pos]` without reading past `limit`,
-/// returning `(value, bytes_consumed)`.
-priv fn decode_varint_limit(buf: [u8], pos: u64, limit: u64) -> (u32, u64) fails { MqttError } {
-    let end: u64 = if limit < buf.len() { limit } else { buf.len() }
+/// Slow path for 3- and 4-byte MQTT Variable Byte Integers (or truncated/malformed/overlong varints).
+@overflow(wrap)
+priv fn decode_varint_slow(buf: [u8], pos: u64, end: u64) -> (u32, u64) fails { MqttError } {
     let val: u32 = 0u32
     let shift: u32 = 0u32
     let idx: u64 = 0u64
@@ -210,13 +219,38 @@ priv fn decode_varint_limit(buf: [u8], pos: u64, limit: u64) -> (u32, u64) fails
             fail .MalformedVarint { at: off }
         }
         val = val | (digit << shift)
-        idx += 1u64
+        idx = idx + 1u64
         if !cont {
             return (val, idx)
         }
-        shift += 7u32
+        shift = shift + 7u32
     }
     fail .MalformedVarint { at: pos + 3u64 }
+}
+
+/// Decode an MQTT Variable Byte Integer starting at `buf[pos]` without reading past `limit`,
+/// with inline 1-byte and 2-byte fast paths, returning `(value, bytes_consumed)`.
+@inline(always)
+@overflow(wrap)
+priv fn decode_varint_limit(buf: [u8], pos: u64, limit: u64) -> (u32, u64) fails { MqttError } {
+    let end: u64 = if limit < buf.len() { limit } else { buf.len() }
+    if pos >= end {
+        fail .Incomplete
+    }
+    let b0: u8 = buf[pos]
+    if b0 < 0x80u8 {
+        return (b0.to_u32(), 1u64)
+    }
+    if pos + 1u64 < end {
+        let b1: u8 = buf[pos + 1u64]
+        if b1 < 0x80u8 {
+            if b1 == 0u8 {
+                fail .OverlongVarint { at: pos + 1u64 }
+            }
+            return (((b0 & 0x7Fu8).to_u32()) | (b1.to_u32() << 7u32), 2u64)
+        }
+    }
+    decode_varint_slow(buf, pos, end)?
 }
 
 /// Decode an MQTT Variable Byte Integer starting at `buf[pos]`, returning `(value, bytes_consumed)`.
@@ -317,16 +351,24 @@ pub fn peek_mqtt_packet(buf: [u8]) -> PacketScan {
 /// - Unicode non-characters `U+FDD0..=U+FDEF` and `U+nFFFE` / `U+nFFFF` across all planes (including `U+FFFE` and `U+FFFF`).
 ///
 /// Preserves `U+FEFF` (BOM) per MQTT §1.5.4. Executes with zero heap allocations.
+@overflow(wrap)
 pub fn validate_mqtt_utf8_range(bytes: [u8], start: u64, end: u64) fails { MqttError } {
     let i: u64 = start
+    // SIMD fast-path: printable ASCII 0x20..=0x7E is guaranteed valid MQTT §1.5.4 UTF-8.
+    while i + 16u64 <= end {
+        let v: simd<u8, 16> = std.simd.u8x16.load(bytes, i)
+        if std.simd.u8x16.in_range(v, 0x20u8, 0x7Eu8).all() {
+            i = i + 16u64
+        } else {
+            break
+        }
+    }
     while i < end {
         let b0: u8 = bytes[i]
-        if b0 < 0x80u8 {
-            let cp: u32 = b0.to_u32()
-            if cp <= 0x1Fu32 || cp == 0x7Fu32 {
-                fail .ForbiddenUtf8Char { codepoint: cp, at: i }
-            }
-            i += 1u64
+        if (b0 - 0x20u8) <= 0x5Eu8 {
+            i = i + 1u64
+        } else if b0 < 0x80u8 {
+            fail .ForbiddenUtf8Char { codepoint: b0.to_u32(), at: i }
         } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
             if i + 1u64 >= end {
                 fail .InvalidUtf8 { at: i }
@@ -339,7 +381,7 @@ pub fn validate_mqtt_utf8_range(bytes: [u8], start: u64, end: u64) fails { MqttE
             if cp >= 0x80u32 && cp <= 0x9Fu32 {
                 fail .ForbiddenUtf8Char { codepoint: cp, at: i }
             }
-            i += 2u64
+            i = i + 2u64
         } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
             if i + 2u64 >= end {
                 fail .InvalidUtf8 { at: i }
@@ -364,7 +406,7 @@ pub fn validate_mqtt_utf8_range(bytes: [u8], start: u64, end: u64) fails { MqttE
             if (cp >= 0xFDD0u32 && cp <= 0xFDEFu32) || cp == 0xFFFEu32 || cp == 0xFFFFu32 {
                 fail .ForbiddenUtf8Char { codepoint: cp, at: i }
             }
-            i += 3u64
+            i = i + 3u64
         } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
             if i + 3u64 >= end {
                 fail .InvalidUtf8 { at: i }
@@ -395,7 +437,7 @@ pub fn validate_mqtt_utf8_range(bytes: [u8], start: u64, end: u64) fails { MqttE
             if low16 == 0xFFFEu32 || low16 == 0xFFFFu32 {
                 fail .ForbiddenUtf8Char { codepoint: cp, at: i }
             }
-            i += 4u64
+            i = i + 4u64
         } else {
             fail .InvalidUtf8 { at: i }
         }
@@ -416,28 +458,29 @@ pub fn validate_mqtt_utf8(bytes: [u8]) -> bool {
 }
 
 /// Read a big-endian `u16` at `buf[pos..pos + 2]`, checking `limit`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn read_u16_be(buf: [u8], pos: u64, limit: u64) -> u16 fails { MqttError } {
-    if pos + 2u64 > limit {
+    if limit - pos < 2u64 {
         fail .InvalidRemainingLength { expected: pos + 2u64, found: limit }
     }
-    (buf[pos].to_u16() << 8u16) | buf[pos + 1u64].to_u16()
+    std.bytes.load_u16_be(buf, pos)
 }
 
 /// Read a big-endian `u32` at `buf[pos..pos + 4]`, checking `limit`.
-@inline
+@inline(always)
+@overflow(wrap)
 priv fn read_u32_be(buf: [u8], pos: u64, limit: u64) -> u32 fails { MqttError } {
-    if pos + 4u64 > limit {
+    if limit - pos < 4u64 {
         fail .InvalidRemainingLength { expected: pos + 4u64, found: limit }
     }
-    (buf[pos].to_u32() << 24u32)
-        | (buf[pos + 1u64].to_u32() << 16u32)
-        | (buf[pos + 2u64].to_u32() << 8u32)
-        | buf[pos + 3u64].to_u32()
+    std.bytes.load_u32_be(buf, pos)
 }
 
 /// Read a 2-byte length-prefixed MQTT UTF-8 encoded string starting at `buf[pos]`,
 /// strictly validating MQTT §1.5.4 rules, returning `(string, next_pos)`.
+@inline
+@overflow(wrap)
 priv fn read_mqtt_str(buf: [u8], pos: u64, limit: u64) -> (str, u64) fails { MqttError } {
     let slen: u64 = read_u16_be(buf, pos, limit)?.to_u64()
     let start: u64 = pos + 2u64
@@ -445,15 +488,85 @@ priv fn read_mqtt_str(buf: [u8], pos: u64, limit: u64) -> (str, u64) fails { Mqt
     if end > limit {
         fail .InvalidRemainingLength { expected: end, found: limit }
     }
-    validate_mqtt_utf8_range(buf, start, end)?
-    let s: str = std.text.from_utf8_slice(buf[start..end]) catch {
+    if slen == 0u64 {
+        return ("", end)
+    }
+    // Single-pass printable-ASCII fast path (0x20..=0x7E)
+    let i: u64 = start
+    while i + 16u64 <= end {
+        if std.simd.u8x16.in_range(std.simd.u8x16.load(buf, i), 0x20u8, 0x7Eu8).all() {
+            i = i + 16u64
+        } else {
+            break
+        }
+    }
+    while i < end && (buf[i] - 0x20u8) <= 0x5Eu8 {
+        i = i + 1u64
+    }
+    if i == end {
+        let s: str = std.bytes.to_str_ascii(buf[start..end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+        }
+        return (s, end)
+    }
+    validate_mqtt_utf8_range(buf, i, end)?
+    let s: str = std.bytes.to_str(buf[start..end]) catch {
         std.Malformed { .. } => fail .InvalidUtf8 { at: start },
     }
     (s, end)
 }
 
+/// Fused MQTT Topic Name reader: validates MQTT §1.5.4 UTF-8 AND detects wildcards (`+`/`#`) in
+/// one SIMD pass (`0x2C..=0x7E` excludes all C0/DEL/non-ASCII/`#`/`+`), returning `(topic, has_wildcard, next_pos)`.
+@inline
+@overflow(wrap)
+priv fn read_mqtt_topic_str(buf: [u8], pos: u64, limit: u64) -> (str, bool, u64) fails { MqttError } {
+    let slen: u64 = read_u16_be(buf, pos, limit)?.to_u64()
+    let start: u64 = pos + 2u64
+    let end: u64 = start + slen
+    if end > limit {
+        fail .InvalidRemainingLength { expected: end, found: limit }
+    }
+    if slen == 0u64 {
+        return ("", false, end)
+    }
+    // 0x2C..=0x7E proves valid ASCII, no C0 (0x00..0x1F), no DEL (0x7F), no '#' (0x23), no '+' (0x2B).
+    let i: u64 = start
+    while i + 32u64 <= end {
+        if std.simd.u8x32.in_range(std.simd.u8x32.load(buf, i), 0x2Cu8, 0x7Eu8).all() {
+            i = i + 32u64
+        } else {
+            break
+        }
+    }
+    while i + 16u64 <= end {
+        if std.simd.u8x16.in_range(std.simd.u8x16.load(buf, i), 0x2Cu8, 0x7Eu8).all() {
+            i = i + 16u64
+        } else {
+            break
+        }
+    }
+    while i < end && (buf[i] - 0x2Cu8) <= 0x52u8 {
+        i = i + 1u64
+    }
+    if i == end {
+        let s: str = std.bytes.to_str_ascii(buf[start..end]) catch {
+            std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+        }
+        return (s, false, end)
+    }
+    validate_mqtt_utf8_range(buf, i, end)?
+    let has_wc: bool = std.bytes.find_byte2(buf, i, end, 43u8, 35u8) < end
+    let s: str = std.bytes.to_str(buf[start..end]) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { at: start },
+    }
+    (s, has_wc, end)
+}
+
 /// Read a 2-byte length-prefixed MQTT Binary Data field starting at `buf[pos]`,
 /// returning `(bytes, next_pos)`.
+@inline
+@overflow(wrap)
 priv fn read_mqtt_binary(buf: [u8], pos: u64, limit: u64) -> (Vec<u8>, u64) fails { MqttError } {
     let blen: u64 = read_u16_be(buf, pos, limit)?.to_u64()
     let start: u64 = pos + 2u64
@@ -461,9 +574,12 @@ priv fn read_mqtt_binary(buf: [u8], pos: u64, limit: u64) -> (Vec<u8>, u64) fail
     if end > limit {
         fail .InvalidRemainingLength { expected: end, found: limit }
     }
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(blen)
-    b.push_bytes(buf[start..end])
-    (std.bytes.Bytes.into_vec(move b), end)
+    if blen == 0u64 {
+        return (Vec.new<u8>(), end)
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(blen)
+    out.push_bytes(buf[start..end])
+    (out, end)
 }
 
 /// Encode a 2-byte length-prefixed MQTT §1.5.4 UTF-8 string into `out`.

@@ -43,7 +43,7 @@ pub enum QoS {
 }
 
 /// Encode `QoS` to its 2-bit wire representation (`0`, `1`, or `2`).
-@inline
+@inline(always)
 pub fn QoS.to_u8(q: QoS) -> u8 {
     match q {
         .AtMostOnce => 0u8,
@@ -103,7 +103,7 @@ pub struct ReasonCode {
 }
 
 /// Construct a `ReasonCode` from its raw wire byte.
-@inline
+@inline(always)
 pub fn ReasonCode.from_u8(code: u8) -> ReasonCode {
     ReasonCode { code }
 }

@@ -33,31 +33,60 @@ priv fn starts_with_share_prefix(bytes: [u8]) -> bool {
 }
 
 /// Validate a non-shared MQTT Topic Filter over `bytes[start..end]` (after UTF-8 and total-length checks).
+@inline
+@overflow(wrap)
 priv fn is_valid_raw_filter_range(bytes: [u8], start: u64, end: u64) -> bool {
     if start >= end {
         return false
     }
-    for i in start..end {
-        let b: u8 = bytes[i]
+    let pos: u64 = start
+    while pos < end {
+        let hit: u64 = std.bytes.find_byte2(bytes, pos, end, 35u8, 43u8)
+        if hit == end {
+            return true
+        }
+        let b: u8 = bytes[hit]
         if b == 35u8 {
             // '#' MUST be the very last character and either alone or preceded by '/'
-            if i + 1u64 != end {
+            if hit + 1u64 != end {
                 return false
             }
-            if i > start && bytes[i - 1u64] != 47u8 {
+            if hit > start && bytes[hit - 1u64] != 47u8 {
                 return false
             }
-        } else if b == 43u8 {
-            // '+' MUST occupy an entire level: bounded by start/'/' on left and end/'/' on right
-            if i > start && bytes[i - 1u64] != 47u8 {
-                return false
-            }
-            if i + 1u64 < end && bytes[i + 1u64] != 47u8 {
-                return false
-            }
+            return true
         }
+        // '+' MUST occupy an entire level: bounded by start/'/' on left and end/'/' on right
+        if hit > start && bytes[hit - 1u64] != 47u8 {
+            return false
+        }
+        if hit + 1u64 < end && bytes[hit + 1u64] != 47u8 {
+            return false
+        }
+        pos = hit + 1u64
     }
     true
+}
+
+/// Validate a topic filter whose bytes have already passed MQTT §1.5.4 UTF-8 validation.
+@inline
+@overflow(wrap)
+priv fn is_valid_topic_filter_prevalidated(bytes: [u8]) -> bool {
+    let n: u64 = bytes.len()
+    if n == 0u64 || n > MQTT_MAX_STR_LEN {
+        return false
+    }
+    if bytes[0u64] == 36u8 && starts_with_share_prefix(bytes) {
+        let slash: u64 = std.bytes.find_byte(bytes, 7u64, n, 47u8)
+        if slash == 7u64 || slash + 1u64 >= n {
+            return false
+        }
+        if std.bytes.find_byte2(bytes, 7u64, slash, 43u8, 35u8) < slash {
+            return false
+        }
+        return is_valid_raw_filter_range(bytes, slash + 1u64, n)
+    }
+    is_valid_raw_filter_range(bytes, 0u64, n)
 }
 
 /// Parse the byte offsets of an MQTT 5.0 Shared Subscription `$share/{ShareName}/{filter}`
@@ -107,22 +136,31 @@ pub fn is_shared_subscription(filter: str) -> bool {
 /// non-empty, `<= 65535` bytes, valid MQTT §1.5.4 UTF-8, and contains neither `'+'` nor `'#'`.
 ///
 /// Verified under `@budget(max_heap_allocs: 0)`.
+@overflow(wrap)
 pub fn is_valid_topic_name(topic: str) -> bool {
     let bytes: [u8] = topic
     let n: u64 = bytes.len()
     if n == 0u64 || n > MQTT_MAX_STR_LEN {
         return false
     }
-    if !validate_mqtt_utf8(bytes) {
-        return false
-    }
-    for i in 0u64..n {
-        let b: u8 = bytes[i]
-        if b == 43u8 || b == 35u8 {
-            return false
+    let i: u64 = 0u64
+    while i + 16u64 <= n {
+        if std.simd.u8x16.in_range(std.simd.u8x16.load(bytes, i), 0x2Cu8, 0x7Eu8).all() {
+            i = i + 16u64
+        } else {
+            break
         }
     }
-    true
+    while i < n && (bytes[i] - 0x2Cu8) <= 0x52u8 {
+        i = i + 1u64
+    }
+    if i == n {
+        return true
+    }
+    if (try validate_mqtt_utf8_range(bytes, i, n)).is_err() {
+        return false
+    }
+    std.bytes.find_byte2(bytes, i, n, 43u8, 35u8) == n
 }
 
 /// Return `true` iff `filter` is a valid OASIS MQTT Topic Filter (§4.7.1 / §4.8.2):
@@ -139,22 +177,7 @@ pub fn is_valid_topic_filter(filter: str) -> bool {
     if !validate_mqtt_utf8(bytes) {
         return false
     }
-    if starts_with_share_prefix(bytes) {
-        // Must conform strictly to $share/{ShareName}/{filter}
-        let slash: u64 = 7u64
-        while slash < n && bytes[slash] != 47u8 {
-            let b: u8 = bytes[slash]
-            if b == 43u8 || b == 35u8 {
-                return false
-            }
-            slash += 1u64
-        }
-        if slash == 7u64 || slash + 1u64 >= n {
-            return false
-        }
-        return is_valid_raw_filter_range(bytes, slash + 1u64, n)
-    }
-    is_valid_raw_filter_range(bytes, 0u64, n)
+    is_valid_topic_filter_prevalidated(bytes)
 }
 
 /// Return `true` iff `bytes_a[a_start..a_end]` equals `bytes_b[b_start..b_end]` byte-for-byte.

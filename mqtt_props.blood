@@ -203,7 +203,7 @@ pub struct MqttProperties {
 }
 
 /// Create an empty `MqttProperties` list (zero heap allocations).
-@inline
+@inline(always)
 pub fn MqttProperties.empty() -> MqttProperties {
     MqttProperties { items: Vec.new<MqttProperty>() }
 }
@@ -436,6 +436,10 @@ pub fn validate_properties(props: MqttProperties, ctx: PropertyContext) -> u64 f
 
 /// Encode `props` (leading Properties Length VBI + each property entry) into `out`.
 pub fn encode_properties_into(mut out: std.bytes.Bytes, props: MqttProperties, ctx: PropertyContext) fails { MqttError } {
+    if props.items.is_empty() {
+        out.push_byte(0u8)
+        return
+    }
     let body_len: u64 = validate_properties(props, ctx)?
     encode_varint_into(mut out, body_len.to_u32())?
     for p in props.items {
@@ -515,7 +519,11 @@ priv fn read_prop_binary(buf: [u8], pos: u64, prop_end: u64) -> (Vec<u8>, u64) f
 
 /// Decode an MQTT 5.0 Properties block starting at `buf[pos]` (bounded by `limit`),
 /// returning `(properties, next_pos)`.
+@overflow(wrap)
 pub fn decode_properties_at(buf: [u8], pos: u64, limit: u64, ctx: PropertyContext) -> (MqttProperties, u64) fails { MqttError } {
+    if pos < limit && buf[pos] == 0u8 {
+        return (MqttProperties.empty(), pos + 1u64)
+    }
     let (prop_len_u32, vbi_len): (u32, u64) = decode_varint_limit(buf, pos, limit) catch {
         MqttError.Incomplete => fail .PropertyLengthMismatch,
         _ => ?,
@@ -525,7 +533,10 @@ pub fn decode_properties_at(buf: [u8], pos: u64, limit: u64, ctx: PropertyContex
     if prop_end > limit {
         fail .PropertyLengthMismatch
     }
-    let items: Vec<MqttProperty> = Vec.new<MqttProperty>()
+    if prop_len_u32 == 0u32 {
+        return (MqttProperties.empty(), prop_end)
+    }
+    let items: Vec<MqttProperty> = Vec.with_capacity<MqttProperty>(4u64)
     let seen: u64 = 0u64
 
     while cursor < prop_end {

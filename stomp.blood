@@ -239,41 +239,11 @@ pub enum StompScan {
     Invalid(StompError),
 }
 
-/// Validate standard RFC 3629 UTF-8 over `buf[start..end]` with zero heap allocations.
+/// Validate standard RFC 3629 UTF-8 over `buf[start..end]` with zero heap allocations (SIMD accelerated).
+@inline
 priv fn validate_stomp_utf8_range(buf: [u8], start: u64, end: u64) fails { StompError } {
-    let i: u64 = start
-    while i < end {
-        let b0: u8 = buf[i]
-        if b0 < 0x80u8 {
-            i += 1u64
-        } else if b0 >= 0xC2u8 && b0 <= 0xDFu8 {
-            if i + 1u64 >= end { fail .InvalidUtf8 { at: i } }
-            let b1: u8 = buf[i + 1u64]
-            if (b1 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 1u64 } }
-            i += 2u64
-        } else if b0 >= 0xE0u8 && b0 <= 0xEFu8 {
-            if i + 2u64 >= end { fail .InvalidUtf8 { at: i } }
-            let b1: u8 = buf[i + 1u64]
-            let b2: u8 = buf[i + 2u64]
-            if (b1 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 1u64 } }
-            if (b2 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 2u64 } }
-            if b0 == 0xE0u8 && b1 < 0xA0u8 { fail .InvalidUtf8 { at: i } }
-            if b0 == 0xEDu8 && b1 >= 0xA0u8 { fail .InvalidUtf8 { at: i } }
-            i += 3u64
-        } else if b0 >= 0xF0u8 && b0 <= 0xF4u8 {
-            if i + 3u64 >= end { fail .InvalidUtf8 { at: i } }
-            let b1: u8 = buf[i + 1u64]
-            let b2: u8 = buf[i + 2u64]
-            let b3: u8 = buf[i + 3u64]
-            if (b1 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 1u64 } }
-            if (b2 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 2u64 } }
-            if (b3 & 0xC0u8) != 0x80u8 { fail .InvalidUtf8 { at: i + 3u64 } }
-            if b0 == 0xF0u8 && b1 < 0x90u8 { fail .InvalidUtf8 { at: i } }
-            if b0 == 0xF4u8 && b1 >= 0x90u8 { fail .InvalidUtf8 { at: i } }
-            i += 4u64
-        } else {
-            fail .InvalidUtf8 { at: i }
-        }
+    std.bytes.validate_utf8(buf[start..end]) catch {
+        std.Malformed { at } => fail .InvalidUtf8 { at: start + at },
     }
 }
 
@@ -410,10 +380,7 @@ pub fn next_stomp_frame(buf: [u8]) -> StompScan {
             break
         }
 
-        let line_end: u64 = pos
-        while line_end < n && buf[line_end] != 10u8 && buf[line_end] != 13u8 {
-            line_end += 1u64
-        }
+        let line_end: u64 = std.bytes.find_byte2(buf, pos, n, 10u8, 13u8)
         if line_end >= n {
             return .Incomplete
         }
@@ -434,11 +401,8 @@ pub fn next_stomp_frame(buf: [u8]) -> StompScan {
             .Err(e) => return .Invalid(e),
         }
 
-        // Locate first ':' separating header-name and header-value
-        let colon: u64 = pos
-        while colon < line_end && buf[colon] != 58u8 {
-            colon += 1u64
-        }
+        // Locate first ':' separating header-name and header-value via SIMD find_byte
+        let colon: u64 = std.bytes.find_byte(buf, pos, line_end, 58u8)
         if colon == pos || colon >= line_end {
             return .Invalid(.InvalidHeader { at: pos })
         }
@@ -482,10 +446,7 @@ pub fn next_stomp_frame(buf: [u8]) -> StompScan {
         return .Complete { command: cmd, body_start, body_end, total_len }
     }
 
-    let k: u64 = body_start
-    while k < n && buf[k] != 0u8 {
-        k += 1u64
-    }
+    let k: u64 = std.bytes.find_byte(buf, body_start, n, 0u8)
     if k >= n {
         return .Incomplete
     }
@@ -496,8 +457,10 @@ pub fn next_stomp_frame(buf: [u8]) -> StompScan {
 }
 
 /// Unescape a validated STOMP 1.2 header slice `buf[start..end]` into an owned `str`.
+/// Fast-path skips intermediate `Bytes` allocation when no backslash (`\`) appears in the slice.
+@overflow(wrap)
 priv fn decode_header_segment(buf: [u8], start: u64, end: u64, escapes: bool) -> str fails { StompError } {
-    if !escapes {
+    if !escapes || std.bytes.find_byte(buf, start, end, 92u8) == end {
         return std.text.from_utf8_slice(buf[start..end]) catch {
             std.Malformed { .. } => fail .InvalidUtf8 { at: start },
         }
@@ -505,24 +468,25 @@ priv fn decode_header_segment(buf: [u8], start: u64, end: u64, escapes: bool) ->
     let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
     let i: u64 = start
     while i < end {
-        let b: u8 = buf[i]
-        if b == 92u8 {
-            if i + 1u64 >= end {
-                fail .InvalidHeaderEscape { at: i }
-            }
-            let esc: u8 = buf[i + 1u64]
-            match esc {
-                114u8 => out.push_byte(13u8), // \r -> CR
-                110u8 => out.push_byte(10u8), // \n -> LF
-                99u8 => out.push_byte(58u8),  // \c -> :
-                92u8 => out.push_byte(92u8),  // \\ -> \
-                _ => fail .InvalidHeaderEscape { at: i },
-            }
-            i += 2u64
-        } else {
-            out.push_byte(b)
-            i += 1u64
+        let hit: u64 = std.bytes.find_byte(buf, i, end, 92u8)
+        if hit > i {
+            out.push_bytes(buf[i..hit])
         }
+        if hit == end {
+            break
+        }
+        if hit + 1u64 >= end {
+            fail .InvalidHeaderEscape { at: hit }
+        }
+        let esc: u8 = buf[hit + 1u64]
+        match esc {
+            114u8 => out.push_byte(13u8), // \r -> CR
+            110u8 => out.push_byte(10u8), // \n -> LF
+            99u8 => out.push_byte(58u8),  // \c -> :
+            92u8 => out.push_byte(92u8),  // \\ -> \
+            _ => fail .InvalidHeaderEscape { at: hit },
+        }
+        i = hit + 2u64
     }
     out.to_str() catch {
         std.Malformed { .. } => fail .InvalidUtf8 { at: start },
@@ -546,30 +510,17 @@ pub fn parse_stomp_frame(buf: [u8]) -> (StompFrame, u64) fails { StompError } {
     let escapes: bool = cmd.escapes_headers()
 
     // Skip command line EOL (already validated by next_stomp_frame)
-    let pos: u64 = 0u64
-    while buf[pos] != 10u8 {
-        pos += 1u64
-    }
-    pos += 1u64
+    let n: u64 = buf.len()
+    let pos: u64 = std.bytes.find_byte(buf, 0u64, n, 10u8) + 1u64
 
-    let headers: Vec<StompHeader> = Vec.new<StompHeader>()
+    let headers: Vec<StompHeader> = Vec.with_capacity<StompHeader>(4u64)
     loop {
-        if buf[pos] == 10u8 {
+        if buf[pos] == 10u8 || buf[pos] == 13u8 {
             break
         }
-        if buf[pos] == 13u8 {
-            break
-        }
-        let line_end: u64 = pos
-        while buf[line_end] != 10u8 && buf[line_end] != 13u8 {
-            line_end += 1u64
-        }
+        let line_end: u64 = std.bytes.find_byte2(buf, pos, n, 10u8, 13u8)
         let next_pos: u64 = if buf[line_end] == 13u8 { line_end + 2u64 } else { line_end + 1u64 }
-
-        let colon: u64 = pos
-        while buf[colon] != 58u8 {
-            colon += 1u64
-        }
+        let colon: u64 = std.bytes.find_byte(buf, pos, line_end, 58u8)
 
         let key: str = decode_header_segment(buf, pos, colon, escapes)?
         let value: str = decode_header_segment(buf, colon + 1u64, line_end, escapes)?
@@ -578,9 +529,13 @@ pub fn parse_stomp_frame(buf: [u8]) -> (StompFrame, u64) fails { StompError } {
     }
 
     let body_len: u64 = body_end - body_start
-    let body_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(body_len)
-    body_buf.push_bytes(buf[body_start..body_end])
-    let body: Vec<u8> = std.bytes.Bytes.into_vec(move body_buf)
+    let body: Vec<u8> = if body_len == 0u64 {
+        Vec.new<u8>()
+    } else {
+        let v: Vec<u8> = Vec.with_capacity<u8>(body_len)
+        v.push_bytes(buf[body_start..body_end])
+        v
+    }
 
     (StompFrame { command: cmd, headers, body }, total_len)
 }
@@ -687,12 +642,7 @@ priv fn encode_header_segment(mut out: std.bytes.Bytes, s: str, escapes: bool, i
 /// Return `true` iff `body` contains at least one embedded NUL (`0x00`) byte.
 @inline
 priv fn bytes_contain_nul(body: [u8]) -> bool {
-    for i in 0u64..body.len() {
-        if body[i] == 0u8 {
-            return true
-        }
-    }
-    false
+    std.bytes.find_byte(body, 0u64, body.len(), 0u8) < body.len()
 }
 
 /// Encode `frame` into `out` in canonical STOMP 1.2 wire format.

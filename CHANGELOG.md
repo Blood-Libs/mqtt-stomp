@@ -2,6 +2,21 @@
 
 All notable changes to `mqtt_stomp` are documented in this file.
 
+## [0.2.0] - 2026-12-31
+
+### Performance
+- **Inline MQTT Fixed Header & 1–2 Byte Varint Fast Path (`mqtt_codec.blood`, `mqtt_varint.blood`):**
+  - Eliminated intermediate `PacketScan` boxing, `Result` wrapping, and double header parsing in `decode_mqtt_packet` and `decode_mqtt_stream`, dispatching `PUBLISH` first with inline 1-byte and 2-byte Remaining Length decoding.
+  - Upgraded `read_u16_be` / `read_u32_be` to `@inline(always) @overflow(wrap)` using intrinsic `std.bytes.load_u16_be` / `load_u32_be`, and unrolled 1–4 byte `encode_varint_into`.
+- **Single-Pass SIMD MQTT §1.5.4 UTF-8 + Wildcard Validation (`mqtt_varint.blood`, `mqtt_topic.blood`):**
+  - Added `u8x32`/`u8x16` SIMD `in_range(0x2C, 0x7E)` fused topic reader (`read_mqtt_topic_str`) proving valid ASCII UTF-8, absence of C0/DEL control bytes, and absence of `+`/`#` wildcards in one pass — eliminating 3 redundant passes per `PUBLISH` and `CONNECT` Will topic.
+  - Added SIMD `in_range(0x20, 0x7E)` fast path in `validate_mqtt_utf8_range` and `read_mqtt_str`, plus SIMD `find_byte`/`find_byte2` prevalidated topic filter validation (`is_valid_topic_filter_prevalidated`).
+- **Zero-Intermediate-Buffer Encoders & Empty Properties Fast Path (`mqtt_codec.blood`, `mqtt_props.blood`):**
+  - Encoded `PUBLISH`, `CONNACK`, `PUBACK`/`PUBREC`/`PUBREL`/`PUBCOMP`, `DISCONNECT`, and `AUTH` directly into `out` with pre-computed `reserve` (zero temporary `body` heap buffer).
+  - Added 1-byte fast path in `decode_properties_at` and `encode_properties_into` when `prop_len == 0` / `props.is_empty()` with zero `Vec` allocation, and pre-sized `Vec.with_capacity` for `PUBLISH` payloads, `SUBSCRIBE`, `SUBACK`, `UNSUBSCRIBE`, and `UNSUBACK`.
+- **SIMD STOMP 1.2 Scanner & Zero-Copy Unescape Fast Path (`stomp.blood`):**
+  - Replaced scalar EOL, colon, NUL, and backslash scanning loops with `std.bytes.find_byte` / `find_byte2` SIMD, upgraded `validate_stomp_utf8_range` to `std.bytes.validate_utf8`, and skipped intermediate `Bytes` allocation in `decode_header_segment` when no `\` escape is present.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added

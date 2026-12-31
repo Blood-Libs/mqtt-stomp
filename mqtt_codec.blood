@@ -24,7 +24,8 @@ priv fn require_empty_props_in_v3(props: MqttProperties, version: ProtocolVersio
     }
 }
 
-/// Encode `PUBACK`, `PUBREC`, `PUBREL`, or `PUBCOMP` with MQTT 5.0 compact reason-code omission.
+/// Encode `PUBACK`, `PUBREC`, `PUBREL`, or `PUBCOMP` directly into `out` (zero intermediate buffer).
+@overflow(wrap)
 priv fn encode_pub_ack_family(
     mut out: std.bytes.Bytes,
     pt: PacketType,
@@ -40,23 +41,39 @@ priv fn encode_pub_ack_family(
     }
     validate_reason_code(reason_code, version, pt)?
     require_empty_props_in_v3(properties, version)?
-
-    let body: std.bytes.Bytes = std.bytes.Bytes.new()
-    body.push_u16_be(packet_id)
-    if version is .V5_0 {
-        if !properties.is_empty() {
-            body.push_byte(reason_code.code)
-            encode_properties_into(mut body, properties, ctx)?
-        } else if reason_code.code != 0x00u8 {
-            // Compact omission of properties length when properties are empty (remaining length == 3)
-            body.push_byte(reason_code.code)
-        }
-        // When reason_code == 0x00 and properties are empty, both are omitted (remaining length == 2)
+    let first: u8 = (pt.to_u8() << 4u8) | (flags & 0x0Fu8)
+    if version is .V3_1_1 || (properties.is_empty() && reason_code.code == 0x00u8) {
+        out.reserve(4u64)
+        out.push_byte(first)
+        out.push_byte(2u8)
+        out.push_u16_be(packet_id)
+        return
     }
-    write_fixed_and_body(mut out, pt, flags, body.view_of())?
+    if properties.is_empty() {
+        out.reserve(5u64)
+        out.push_byte(first)
+        out.push_byte(3u8)
+        out.push_u16_be(packet_id)
+        out.push_byte(reason_code.code)
+        return
+    }
+    let prop_body_len: u64 = validate_properties(properties, ctx)?
+    let prop_vbi_len: u64 = varint_encoded_len(prop_body_len.to_u32())?
+    let rem: u64 = 3u64 + prop_vbi_len + prop_body_len
+    if rem > MQTT_MAX_VARINT.to_u64() {
+        fail .VarintOutOfRange { value: MQTT_MAX_VARINT + 1u32 }
+    }
+    out.reserve(1u64 + varint_encoded_len(rem.to_u32())? + rem)
+    out.push_byte(first)
+    encode_varint_into(mut out, rem.to_u32())?
+    out.push_u16_be(packet_id)
+    out.push_byte(reason_code.code)
+    encode_properties_into(mut out, properties, ctx)?
 }
 
 /// Decode `PUBACK`, `PUBREC`, `PUBREL`, or `PUBCOMP` handling compact v5.0 encoding (remaining length 2, 3, or >= 4).
+@inline
+@overflow(wrap)
 priv fn decode_pub_ack_family(
     buf: [u8],
     body_start: u64,
@@ -66,18 +83,22 @@ priv fn decode_pub_ack_family(
     version: ProtocolVersion,
 ) -> (u16, ReasonCode, MqttProperties) fails { MqttError } {
     let rem: u64 = pkt_end - body_start
-    if rem < 2u64 {
-        fail .InvalidRemainingLength { expected: 2u64, found: rem }
-    }
-    let packet_id: u16 = read_u16_be(buf, body_start, pkt_end)?
-    if packet_id == 0u16 {
-        fail .InvalidPacketId
-    }
     if version is .V3_1_1 {
         if rem != 2u64 {
             fail .InvalidRemainingLength { expected: 2u64, found: rem }
         }
+        let packet_id: u16 = std.bytes.load_u16_be(buf, body_start)
+        if packet_id == 0u16 {
+            fail .InvalidPacketId
+        }
         return (packet_id, RC_SUCCESS, MqttProperties.empty())
+    }
+    if rem < 2u64 {
+        fail .InvalidRemainingLength { expected: 2u64, found: rem }
+    }
+    let packet_id: u16 = std.bytes.load_u16_be(buf, body_start)
+    if packet_id == 0u16 {
+        fail .InvalidPacketId
     }
     if rem == 2u64 {
         return (packet_id, RC_SUCCESS, MqttProperties.empty())
@@ -105,7 +126,7 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
             if version is .V3_1_1 && c.username.is_none() && c.password.is_some() {
                 fail .InvalidConnectFlags { flags: 0x40u8 }
             }
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
             // Protocol Name: "MQTT"
             body.push_u16_be(4u16)
             body.push_bytes("MQTT")
@@ -156,13 +177,26 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
                 fail .InvalidConnAckFlags { flags: 0x01u8 }
             }
             require_empty_props_in_v3(ca.properties, version)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
-            body.push_byte(if ca.session_present { 1u8 } else { 0u8 })
-            body.push_byte(ca.reason_code.code)
-            if version is .V5_0 {
+            if version is .V3_1_1 {
+                out.reserve(4u64)
+                out.push_byte(0x20u8)
+                out.push_byte(2u8)
+                out.push_byte(if ca.session_present { 1u8 } else { 0u8 })
+                out.push_byte(ca.reason_code.code)
+            } else if ca.properties.is_empty() {
+                out.reserve(5u64)
+                out.push_byte(0x20u8)
+                out.push_byte(3u8)
+                out.push_byte(if ca.session_present { 1u8 } else { 0u8 })
+                out.push_byte(ca.reason_code.code)
+                out.push_byte(0u8)
+            } else {
+                let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+                body.push_byte(if ca.session_present { 1u8 } else { 0u8 })
+                body.push_byte(ca.reason_code.code)
                 encode_properties_into(mut body, ca.properties, .ConnAck)?
+                write_fixed_and_body(mut out, .ConnAck, 0u8, body.view_of())?
             }
-            write_fixed_and_body(mut out, .ConnAck, 0u8, body.view_of())?
         },
 
         .Publish(p) => {
@@ -186,16 +220,39 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
             let flags: u8 = (if p.dup { 0x08u8 } else { 0u8 })
                 | (p.qos.to_u8() << 1u8)
                 | (if p.retain { 0x01u8 } else { 0u8 })
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
-            write_mqtt_str(mut body, p.topic)?
+            let topic_bytes: [u8] = p.topic
+            let topic_len: u64 = topic_bytes.len()
+            if topic_len > MQTT_MAX_STR_LEN {
+                fail .StringTooLong { len: topic_len }
+            }
+            let pkid_len: u64 = if p.packet_id.is_some() { 2u64 } else { 0u64 }
+            let prop_wire_len: u64 = if version is .V5_0 {
+                if p.properties.is_empty() {
+                    1u64
+                } else {
+                    let pb: u64 = validate_properties(p.properties, .Publish)?
+                    varint_encoded_len(pb.to_u32())? + pb
+                }
+            } else {
+                0u64
+            }
+            let rem: u64 = 2u64 + topic_len + pkid_len + prop_wire_len + p.payload.len()
+            if rem > MQTT_MAX_VARINT.to_u64() {
+                fail .VarintOutOfRange { value: MQTT_MAX_VARINT + 1u32 }
+            }
+            let vbi_len: u64 = varint_encoded_len(rem.to_u32())?
+            out.reserve(1u64 + vbi_len + rem)
+            out.push_byte(0x30u8 | flags)
+            encode_varint_into(mut out, rem.to_u32())?
+            out.push_u16_be(topic_len.to_u16())
+            out.push_bytes(topic_bytes)
             if p.packet_id is .Some(id) {
-                body.push_u16_be(id)
+                out.push_u16_be(id)
             }
             if version is .V5_0 {
-                encode_properties_into(mut body, p.properties, .Publish)?
+                encode_properties_into(mut out, p.properties, .Publish)?
             }
-            body.push_bytes(p.payload)
-            write_fixed_and_body(mut out, .Publish, flags, body.view_of())?
+            out.push_bytes(p.payload)
         },
 
         .PubAck(pa) => {
@@ -219,7 +276,7 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
                 fail .EmptyPayloadList
             }
             require_empty_props_in_v3(sub.properties, version)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
             body.push_u16_be(sub.packet_id)
             if version is .V5_0 {
                 encode_properties_into(mut body, sub.properties, .Subscribe)?
@@ -259,7 +316,7 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
                 fail .EmptyPayloadList
             }
             require_empty_props_in_v3(sa.properties, version)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
             body.push_u16_be(sa.packet_id)
             if version is .V5_0 {
                 encode_properties_into(mut body, sa.properties, .SubAck)?
@@ -279,7 +336,7 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
                 fail .EmptyPayloadList
             }
             require_empty_props_in_v3(unsub.properties, version)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
             body.push_u16_be(unsub.packet_id)
             if version is .V5_0 {
                 encode_properties_into(mut body, unsub.properties, .Unsubscribe)?
@@ -298,7 +355,7 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
                 fail .InvalidPacketId
             }
             require_empty_props_in_v3(ua.properties, version)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
+            let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(16u64)
             body.push_u16_be(ua.packet_id)
             if version is .V3_1_1 {
                 if !ua.reason_codes.is_empty() {
@@ -330,16 +387,21 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
         .Disconnect(d) => {
             validate_reason_code(d.reason_code, version, .Disconnect)?
             require_empty_props_in_v3(d.properties, version)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
-            if version is .V5_0 {
-                if !d.properties.is_empty() {
-                    body.push_byte(d.reason_code.code)
-                    encode_properties_into(mut body, d.properties, .Disconnect)?
-                } else if d.reason_code.code != 0x00u8 {
-                    body.push_byte(d.reason_code.code)
-                }
+            if version is .V3_1_1 || (d.properties.is_empty() && d.reason_code.code == 0x00u8) {
+                out.reserve(2u64)
+                out.push_byte(0xE0u8)
+                out.push_byte(0x00u8)
+            } else if d.properties.is_empty() {
+                out.reserve(3u64)
+                out.push_byte(0xE0u8)
+                out.push_byte(0x01u8)
+                out.push_byte(d.reason_code.code)
+            } else {
+                let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
+                body.push_byte(d.reason_code.code)
+                encode_properties_into(mut body, d.properties, .Disconnect)?
+                write_fixed_and_body(mut out, .Disconnect, 0u8, body.view_of())?
             }
-            write_fixed_and_body(mut out, .Disconnect, 0u8, body.view_of())?
         },
 
         .Auth(a) => {
@@ -347,14 +409,21 @@ pub fn encode_mqtt_packet_into(mut out: std.bytes.Bytes, pkt: MqttPacket, versio
                 fail .AuthNotSupportedInV3
             }
             validate_reason_code(a.reason_code, .V5_0, .Auth)?
-            let body: std.bytes.Bytes = std.bytes.Bytes.new()
-            if !a.properties.is_empty() {
+            if a.properties.is_empty() && a.reason_code.code == 0x00u8 {
+                out.reserve(2u64)
+                out.push_byte(0xF0u8)
+                out.push_byte(0x00u8)
+            } else if a.properties.is_empty() {
+                out.reserve(3u64)
+                out.push_byte(0xF0u8)
+                out.push_byte(0x01u8)
+                out.push_byte(a.reason_code.code)
+            } else {
+                let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(32u64)
                 body.push_byte(a.reason_code.code)
                 encode_properties_into(mut body, a.properties, .Auth)?
-            } else if a.reason_code.code != 0x00u8 {
-                body.push_byte(a.reason_code.code)
+                write_fixed_and_body(mut out, .Auth, 0u8, body.view_of())?
             }
-            write_fixed_and_body(mut out, .Auth, 0u8, body.view_of())?
         },
     }
 }
@@ -440,8 +509,8 @@ priv fn decode_connect_body(
         } else {
             MqttProperties.empty()
         }
-        let (wtopic, nxt_wt): (str, u64) = read_mqtt_str(buf, cursor, pkt_end)?
-        if !is_valid_topic_name(wtopic) {
+        let (wtopic, has_wc, nxt_wt): (str, bool, u64) = read_mqtt_topic_str(buf, cursor, pkt_end)?
+        if wtopic.is_empty() || has_wc {
             fail .InvalidTopicName
         }
         cursor = nxt_wt
@@ -510,22 +579,126 @@ pub fn decode_connect_packet(buf: [u8]) -> (ConnectPacket, u64) fails { MqttErro
 }
 
 /// Decode one MQTT packet from the front of `buf` using `version`, returning `(packet, total_bytes_consumed)`.
+@overflow(wrap)
 pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u64) fails { MqttError } {
-    let scan: PacketScan = peek_mqtt_packet(buf)
-    let (pt, flags, body_start, pkt_end): (PacketType, u8, u64, u64) = match scan {
-        .Incomplete => fail .Incomplete,
-        .Invalid(e) => fail e,
-        .Complete { packet_type, flags, header_len, total_len, .. } => (packet_type, flags, header_len, total_len),
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        fail .Incomplete
+    }
+    let b0: u8 = buf[0u64]
+    let pt_raw: u8 = b0 >> 4u8
+    let flags: u8 = b0 & 0x0Fu8
+
+    // Validate packet type nibble (1..=15) and fixed-header flags before checking Remaining Length.
+    if pt_raw == 0u8 {
+        fail .InvalidPacketType { raw: 0u8 }
+    }
+    if pt_raw == 3u8 {
+        let qos_raw: u8 = (flags >> 1u8) & 0x03u8
+        if qos_raw == 3u8 || (qos_raw == 0u8 && (flags & 0x08u8) != 0u8) {
+            fail .InvalidHeaderFlags { packet_type: 3u8, flags }
+        }
+    } else if pt_raw == 6u8 || pt_raw == 8u8 || pt_raw == 10u8 {
+        if flags != 0x02u8 {
+            fail .InvalidHeaderFlags { packet_type: pt_raw, flags }
+        }
+    } else if flags != 0u8 {
+        fail .InvalidHeaderFlags { packet_type: pt_raw, flags }
     }
 
-    let rem: u64 = pkt_end - body_start
-    let pkt: MqttPacket = match pt {
-        .Connect => {
+    if n < 2u64 {
+        fail .Incomplete
+    }
+
+    // Inline 1-byte and 2-byte Remaining Length fast path (covers ~99.9% of MQTT frames).
+    let b1: u8 = buf[1u64]
+    let body_start: u64 = 2u64
+    let rem: u64 = b1.to_u64()
+    if b1 >= 0x80u8 {
+        if n >= 3u64 && buf[2u64] < 0x80u8 {
+            let b2: u8 = buf[2u64]
+            if b2 == 0u8 {
+                fail .OverlongVarint { at: 2u64 }
+            }
+            rem = ((b1 & 0x7Fu8).to_u64()) | (b2.to_u64() << 7u64)
+            body_start = 3u64
+        } else {
+            let (rem_u32, vbi_len): (u32, u64) = decode_varint_slow(buf, 1u64, n)?
+            rem = rem_u32.to_u64()
+            body_start = 1u64 + vbi_len
+        }
+    }
+
+    if (pt_raw == 12u8 || pt_raw == 13u8) && rem != 0u64 {
+        fail .InvalidRemainingLength { expected: 0u64, found: rem }
+    }
+
+    let pkt_end: u64 = body_start + rem
+    if n < pkt_end {
+        fail .Incomplete
+    }
+
+    // Dispatch on pt_raw with PUBLISH (3) first — most frequent packet in telemetry streams.
+    if pt_raw == 3u8 {
+        let dup: bool = (flags & 0x08u8) != 0u8
+        let qos_raw: u8 = (flags >> 1u8) & 0x03u8
+        let qos: QoS = if qos_raw == 0u8 { .AtMostOnce } else if qos_raw == 1u8 { .AtLeastOnce } else { .ExactlyOnce }
+        let retain: bool = (flags & 0x01u8) != 0u8
+        let (topic, has_wc, nxt_t): (str, bool, u64) = read_mqtt_topic_str(buf, body_start, pkt_end)?
+        let cursor: u64 = nxt_t
+        let packet_id: Option<u16> = if qos_raw == 0u8 {
+            .None
+        } else {
+            let pid: u16 = read_u16_be(buf, cursor, pkt_end)?
+            if pid == 0u16 {
+                fail .InvalidPacketId
+            }
+            cursor = cursor + 2u64
+            .Some(pid)
+        }
+        let props: MqttProperties = if version is .V5_0 {
+            let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .Publish)?
+            cursor = nxt_p
+            p
+        } else {
+            MqttProperties.empty()
+        }
+        if topic.is_empty() {
+            if !(version is .V5_0 && props.topic_alias().is_some()) {
+                fail .InvalidTopicName
+            }
+        } else if has_wc {
+            fail .InvalidTopicName
+        }
+        let pl_len: u64 = pkt_end - cursor
+        let payload: Vec<u8> = if pl_len == 0u64 {
+            Vec.new<u8>()
+        } else {
+            let v: Vec<u8> = Vec.with_capacity<u8>(pl_len)
+            v.push_bytes(buf[cursor..pkt_end])
+            v
+        }
+        return (
+            .Publish(PublishPacket {
+                dup,
+                qos,
+                retain,
+                topic,
+                packet_id,
+                properties: props,
+                payload,
+            }),
+            pkt_end,
+        )
+    }
+
+    let pkt: MqttPacket = match pt_raw {
+        1u8 => {
             let conn: ConnectPacket = decode_connect_body(buf, body_start, pkt_end, .Some(version))?
             .Connect(conn)
         },
 
-        .ConnAck => {
+        2u8 => {
             if rem < 2u64 {
                 fail .InvalidRemainingLength { expected: 2u64, found: rem }
             }
@@ -554,80 +727,34 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             .ConnAck(ConnAckPacket { session_present, reason_code: rc, properties: props })
         },
 
-        .Publish => {
-            let dup: bool = (flags & 0x08u8) != 0u8
-            let qos: QoS = QoS.from_u8((flags >> 1u8) & 0x03u8)?
-            let retain: bool = (flags & 0x01u8) != 0u8
-            let cursor: u64 = body_start
-            let (topic, nxt_t): (str, u64) = read_mqtt_str(buf, cursor, pkt_end)?
-            cursor = nxt_t
-            let packet_id: Option<u16> = if qos is .AtMostOnce {
-                .None
-            } else {
-                let pid: u16 = read_u16_be(buf, cursor, pkt_end)?
-                if pid == 0u16 {
-                    fail .InvalidPacketId
-                }
-                cursor += 2u64
-                .Some(pid)
-            }
-            let props: MqttProperties = if version is .V5_0 {
-                let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .Publish)?
-                cursor = nxt_p
-                p
-            } else {
-                MqttProperties.empty()
-            }
-            if topic.is_empty() {
-                if !(version is .V5_0 && props.topic_alias().is_some()) {
-                    fail .InvalidTopicName
-                }
-            } else if !is_valid_topic_name(topic) {
-                fail .InvalidTopicName
-            }
-            let pl_len: u64 = pkt_end - cursor
-            let pl_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pl_len)
-            pl_buf.push_bytes(buf[cursor..pkt_end])
-            let payload: Vec<u8> = std.bytes.Bytes.into_vec(move pl_buf)
-            .Publish(PublishPacket {
-                dup,
-                qos,
-                retain,
-                topic,
-                packet_id,
-                properties: props,
-                payload,
-            })
-        },
-
-        .PubAck => {
+        4u8 => {
             let (packet_id, reason_code, properties): (u16, ReasonCode, MqttProperties) =
                 decode_pub_ack_family(buf, body_start, pkt_end, .PubAck, .PubAck, version)?
             .PubAck(PubAckPacket { packet_id, reason_code, properties })
         },
-        .PubRec => {
+        5u8 => {
             let (packet_id, reason_code, properties): (u16, ReasonCode, MqttProperties) =
                 decode_pub_ack_family(buf, body_start, pkt_end, .PubRec, .PubRec, version)?
             .PubRec(PubRecPacket { packet_id, reason_code, properties })
         },
-        .PubRel => {
+        6u8 => {
             let (packet_id, reason_code, properties): (u16, ReasonCode, MqttProperties) =
                 decode_pub_ack_family(buf, body_start, pkt_end, .PubRel, .PubRel, version)?
             .PubRel(PubRelPacket { packet_id, reason_code, properties })
         },
-        .PubComp => {
+        7u8 => {
             let (packet_id, reason_code, properties): (u16, ReasonCode, MqttProperties) =
                 decode_pub_ack_family(buf, body_start, pkt_end, .PubComp, .PubComp, version)?
             .PubComp(PubCompPacket { packet_id, reason_code, properties })
         },
 
-        .Subscribe => {
+        8u8 => {
             let cursor: u64 = body_start
             let packet_id: u16 = read_u16_be(buf, cursor, pkt_end)?
             if packet_id == 0u16 {
                 fail .InvalidPacketId
             }
-            cursor += 2u64
+            cursor = cursor + 2u64
             let props: MqttProperties = if version is .V5_0 {
                 let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .Subscribe)?
                 cursor = nxt_p
@@ -635,10 +762,10 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             } else {
                 MqttProperties.empty()
             }
-            let subs: Vec<Subscription> = Vec.new<Subscription>()
+            let subs: Vec<Subscription> = Vec.with_capacity<Subscription>(4u64)
             while cursor < pkt_end {
                 let (filter, nxt_f): (str, u64) = read_mqtt_str(buf, cursor, pkt_end)?
-                if !is_valid_topic_filter(filter) {
+                if !is_valid_topic_filter_prevalidated(filter) {
                     fail .InvalidTopicFilter
                 }
                 cursor = nxt_f
@@ -646,7 +773,7 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
                     fail .InvalidRemainingLength { expected: cursor + 1u64 - body_start, found: pkt_end - body_start }
                 }
                 let opts: u8 = buf[cursor]
-                cursor += 1u64
+                cursor = cursor + 1u64
                 if version is .V3_1_1 {
                     if (opts & 0xFCu8) != 0u8 {
                         fail .InvalidSubscriptionOptions { raw: opts }
@@ -685,13 +812,13 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             .Subscribe(SubscribePacket { packet_id, properties: props, subscriptions: subs })
         },
 
-        .SubAck => {
+        9u8 => {
             let cursor: u64 = body_start
             let packet_id: u16 = read_u16_be(buf, cursor, pkt_end)?
             if packet_id == 0u16 {
                 fail .InvalidPacketId
             }
-            cursor += 2u64
+            cursor = cursor + 2u64
             let props: MqttProperties = if version is .V5_0 {
                 let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .SubAck)?
                 cursor = nxt_p
@@ -699,12 +826,12 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             } else {
                 MqttProperties.empty()
             }
-            let codes: Vec<ReasonCode> = Vec.new<ReasonCode>()
+            let codes: Vec<ReasonCode> = Vec.with_capacity<ReasonCode>(pkt_end - cursor)
             while cursor < pkt_end {
                 let rc: ReasonCode = ReasonCode.from_u8(buf[cursor])
                 validate_reason_code(rc, version, .SubAck)?
                 codes.push(rc)
-                cursor += 1u64
+                cursor = cursor + 1u64
             }
             if codes.is_empty() {
                 fail .EmptyPayloadList
@@ -712,13 +839,13 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             .SubAck(SubAckPacket { packet_id, properties: props, reason_codes: codes })
         },
 
-        .Unsubscribe => {
+        10u8 => {
             let cursor: u64 = body_start
             let packet_id: u16 = read_u16_be(buf, cursor, pkt_end)?
             if packet_id == 0u16 {
                 fail .InvalidPacketId
             }
-            cursor += 2u64
+            cursor = cursor + 2u64
             let props: MqttProperties = if version is .V5_0 {
                 let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .Unsubscribe)?
                 cursor = nxt_p
@@ -726,10 +853,10 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             } else {
                 MqttProperties.empty()
             }
-            let filters: Vec<str> = Vec.new<str>()
+            let filters: Vec<str> = Vec.with_capacity<str>(4u64)
             while cursor < pkt_end {
                 let (f, nxt_f): (str, u64) = read_mqtt_str(buf, cursor, pkt_end)?
-                if !is_valid_topic_filter(f) {
+                if !is_valid_topic_filter_prevalidated(f) {
                     fail .InvalidTopicFilter
                 }
                 filters.push(f)
@@ -741,13 +868,13 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             .Unsubscribe(UnsubscribePacket { packet_id, properties: props, filters })
         },
 
-        .UnsubAck => {
+        11u8 => {
             let cursor: u64 = body_start
             let packet_id: u16 = read_u16_be(buf, cursor, pkt_end)?
             if packet_id == 0u16 {
                 fail .InvalidPacketId
             }
-            cursor += 2u64
+            cursor = cursor + 2u64
             if version is .V3_1_1 {
                 if cursor != pkt_end {
                     fail .InvalidRemainingLength { expected: 2u64, found: rem }
@@ -760,12 +887,12 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             } else {
                 let (props, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .UnsubAck)?
                 cursor = nxt_p
-                let codes: Vec<ReasonCode> = Vec.new<ReasonCode>()
+                let codes: Vec<ReasonCode> = Vec.with_capacity<ReasonCode>(pkt_end - cursor)
                 while cursor < pkt_end {
                     let rc: ReasonCode = ReasonCode.from_u8(buf[cursor])
                     validate_reason_code(rc, .V5_0, .UnsubAck)?
                     codes.push(rc)
-                    cursor += 1u64
+                    cursor = cursor + 1u64
                 }
                 if codes.is_empty() {
                     fail .EmptyPayloadList
@@ -774,21 +901,10 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             }
         },
 
-        .PingReq => {
-            if rem != 0u64 {
-                fail .InvalidRemainingLength { expected: 0u64, found: rem }
-            }
-            .PingReq
-        },
+        12u8 => .PingReq,
+        13u8 => .PingResp,
 
-        .PingResp => {
-            if rem != 0u64 {
-                fail .InvalidRemainingLength { expected: 0u64, found: rem }
-            }
-            .PingResp
-        },
-
-        .Disconnect => {
+        14u8 => {
             if version is .V3_1_1 {
                 if rem != 0u64 {
                     fail .InvalidRemainingLength { expected: 0u64, found: rem }
@@ -811,7 +927,7 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             }
         },
 
-        .Auth => {
+        15u8 => {
             if version is .V3_1_1 {
                 fail .AuthNotSupportedInV3
             }
@@ -831,6 +947,8 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
                 }
             }
         },
+
+        _ => fail .InvalidPacketType { raw: pt_raw },
     }
 
     (pkt, pkt_end)
@@ -853,14 +971,13 @@ pub fn decode_mqtt_stream(buf: [u8], version: ProtocolVersion) -> (Vec<MqttPacke
     let n: u64 = buf.len()
     while pos < n {
         let slice: [u8] = buf[pos..n]
-        match peek_mqtt_packet(slice) {
-            .Incomplete => break,
-            .Invalid(e) => fail e,
-            .Complete { .. } => {
-                let (pkt, consumed): (MqttPacket, u64) = decode_mqtt_packet(slice, version)?
+        match try decode_mqtt_packet(slice, version) {
+            .Ok((pkt, consumed)) => {
                 out.push(move pkt)
-                pos += consumed
+                pos = pos + consumed
             },
+            .Err(.Incomplete) => break,
+            .Err(e) => fail e,
         }
     }
     (out, pos)
