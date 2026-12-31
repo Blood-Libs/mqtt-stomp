@@ -532,13 +532,6 @@ priv fn read_mqtt_topic_str(buf: [u8], pos: u64, limit: u64) -> (str, bool, u64)
     }
     // 0x2C..=0x7E proves valid ASCII, no C0 (0x00..0x1F), no DEL (0x7F), no '#' (0x23), no '+' (0x2B).
     let i: u64 = start
-    while i + 32u64 <= end {
-        if std.simd.u8x32.in_range(std.simd.u8x32.load(buf, i), 0x2Cu8, 0x7Eu8).all() {
-            i = i + 32u64
-        } else {
-            break
-        }
-    }
     while i + 16u64 <= end {
         if std.simd.u8x16.in_range(std.simd.u8x16.load(buf, i), 0x2Cu8, 0x7Eu8).all() {
             i = i + 16u64

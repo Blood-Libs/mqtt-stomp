@@ -2,6 +2,13 @@
 
 All notable changes to `mqtt_stomp` are documented in this file.
 
+## [0.2.1] - 2026-12-31
+
+### Performance
+- **Inline Hot-Path Packet Decoder Split (`mqtt_codec.blood`, `mqtt_varint.blood`):**
+  - Split `decode_mqtt_packet` into a compact `@inline` hot path (`PUBLISH`, compact 2-byte `PUBACK`/`PUBREC`/`PUBREL`/`PUBCOMP`, `PINGREQ`/`PINGRESP`, compact `DISCONNECT`, and v3.1.1 `CONNACK`) delegating rarer/multi-item packets (`CONNECT`, `SUBSCRIBE`, `SUBACK`, `UNSUBSCRIBE`, `UNSUBACK`, `AUTH`, MQTT 5.0 bodies with properties) to `decode_mqtt_packet_other`. This enables LLVM SROA to eliminate the large `MqttPacket` sret return copy and constant-fold `ProtocolVersion` in streaming decode loops.
+  - Streamlined `read_mqtt_topic_str` SIMD scan to a single `u8x16` + scalar loop for typical short IoT topics.
+
 ## [0.2.0] - 2026-12-31
 
 ### Performance

@@ -578,121 +578,18 @@ pub fn decode_connect_packet(buf: [u8]) -> (ConnectPacket, u64) fails { MqttErro
     }
 }
 
-/// Decode one MQTT packet from the front of `buf` using `version`, returning `(packet, total_bytes_consumed)`.
+/// Out-of-line decoder for control packets outside the inline hot path
+/// (`CONNECT`, `SUBSCRIBE`, `SUBACK`, `UNSUBSCRIBE`, `UNSUBACK`, `AUTH`, and MQTT 5.0 bodies with properties).
 @overflow(wrap)
-pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u64) fails { MqttError } {
-    let n: u64 = buf.len()
-    if n == 0u64 {
-        fail .Incomplete
-    }
-    let b0: u8 = buf[0u64]
-    let pt_raw: u8 = b0 >> 4u8
-    let flags: u8 = b0 & 0x0Fu8
-
-    // Validate packet type nibble (1..=15) and fixed-header flags before checking Remaining Length.
-    if pt_raw == 0u8 {
-        fail .InvalidPacketType { raw: 0u8 }
-    }
-    if pt_raw == 3u8 {
-        let qos_raw: u8 = (flags >> 1u8) & 0x03u8
-        if qos_raw == 3u8 || (qos_raw == 0u8 && (flags & 0x08u8) != 0u8) {
-            fail .InvalidHeaderFlags { packet_type: 3u8, flags }
-        }
-    } else if pt_raw == 6u8 || pt_raw == 8u8 || pt_raw == 10u8 {
-        if flags != 0x02u8 {
-            fail .InvalidHeaderFlags { packet_type: pt_raw, flags }
-        }
-    } else if flags != 0u8 {
-        fail .InvalidHeaderFlags { packet_type: pt_raw, flags }
-    }
-
-    if n < 2u64 {
-        fail .Incomplete
-    }
-
-    // Inline 1-byte and 2-byte Remaining Length fast path (covers ~99.9% of MQTT frames).
-    let b1: u8 = buf[1u64]
-    let body_start: u64 = 2u64
-    let rem: u64 = b1.to_u64()
-    if b1 >= 0x80u8 {
-        if n >= 3u64 && buf[2u64] < 0x80u8 {
-            let b2: u8 = buf[2u64]
-            if b2 == 0u8 {
-                fail .OverlongVarint { at: 2u64 }
-            }
-            rem = ((b1 & 0x7Fu8).to_u64()) | (b2.to_u64() << 7u64)
-            body_start = 3u64
-        } else {
-            let (rem_u32, vbi_len): (u32, u64) = decode_varint_slow(buf, 1u64, n)?
-            rem = rem_u32.to_u64()
-            body_start = 1u64 + vbi_len
-        }
-    }
-
-    if (pt_raw == 12u8 || pt_raw == 13u8) && rem != 0u64 {
-        fail .InvalidRemainingLength { expected: 0u64, found: rem }
-    }
-
-    let pkt_end: u64 = body_start + rem
-    if n < pkt_end {
-        fail .Incomplete
-    }
-
-    // Dispatch on pt_raw with PUBLISH (3) first — most frequent packet in telemetry streams.
-    if pt_raw == 3u8 {
-        let dup: bool = (flags & 0x08u8) != 0u8
-        let qos_raw: u8 = (flags >> 1u8) & 0x03u8
-        let qos: QoS = if qos_raw == 0u8 { .AtMostOnce } else if qos_raw == 1u8 { .AtLeastOnce } else { .ExactlyOnce }
-        let retain: bool = (flags & 0x01u8) != 0u8
-        let (topic, has_wc, nxt_t): (str, bool, u64) = read_mqtt_topic_str(buf, body_start, pkt_end)?
-        let cursor: u64 = nxt_t
-        let packet_id: Option<u16> = if qos_raw == 0u8 {
-            .None
-        } else {
-            let pid: u16 = read_u16_be(buf, cursor, pkt_end)?
-            if pid == 0u16 {
-                fail .InvalidPacketId
-            }
-            cursor = cursor + 2u64
-            .Some(pid)
-        }
-        let props: MqttProperties = if version is .V5_0 {
-            let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .Publish)?
-            cursor = nxt_p
-            p
-        } else {
-            MqttProperties.empty()
-        }
-        if topic.is_empty() {
-            if !(version is .V5_0 && props.topic_alias().is_some()) {
-                fail .InvalidTopicName
-            }
-        } else if has_wc {
-            fail .InvalidTopicName
-        }
-        let pl_len: u64 = pkt_end - cursor
-        let payload: Vec<u8> = if pl_len == 0u64 {
-            Vec.new<u8>()
-        } else {
-            let v: Vec<u8> = Vec.with_capacity<u8>(pl_len)
-            v.push_bytes(buf[cursor..pkt_end])
-            v
-        }
-        return (
-            .Publish(PublishPacket {
-                dup,
-                qos,
-                retain,
-                topic,
-                packet_id,
-                properties: props,
-                payload,
-            }),
-            pkt_end,
-        )
-    }
-
-    let pkt: MqttPacket = match pt_raw {
+priv fn decode_mqtt_packet_other(
+    buf: [u8],
+    pt_raw: u8,
+    body_start: u64,
+    pkt_end: u64,
+    rem: u64,
+    version: ProtocolVersion,
+) -> MqttPacket fails { MqttError } {
+    match pt_raw {
         1u8 => {
             let conn: ConnectPacket = decode_connect_body(buf, body_start, pkt_end, .Some(version))?
             .Connect(conn)
@@ -901,9 +798,6 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
             }
         },
 
-        12u8 => .PingReq,
-        13u8 => .PingResp,
-
         14u8 => {
             if version is .V3_1_1 {
                 if rem != 0u64 {
@@ -950,7 +844,184 @@ pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u
 
         _ => fail .InvalidPacketType { raw: pt_raw },
     }
+}
 
+/// Decode one MQTT packet from the front of `buf` using `version`, returning `(packet, total_bytes_consumed)`.
+///
+/// Inline hot path for fixed-header framing, `PUBLISH`, `PUBACK`/`PUBREC`/`PUBREL`/`PUBCOMP`,
+/// `CONNACK` (v3.1.1), `PINGREQ`, `PINGRESP`, and `DISCONNECT` (compact) so callers iterating over
+/// streams eliminate the large `MqttPacket` sret return copy via LLVM SROA and constant-fold `version`.
+@inline
+@overflow(wrap)
+pub fn decode_mqtt_packet(buf: [u8], version: ProtocolVersion) -> (MqttPacket, u64) fails { MqttError } {
+    let n: u64 = buf.len()
+    if n == 0u64 {
+        fail .Incomplete
+    }
+    let b0: u8 = buf[0u64]
+    let pt_raw: u8 = b0 >> 4u8
+    let flags: u8 = b0 & 0x0Fu8
+
+    // Validate packet type nibble (1..=15) and fixed-header flags before checking Remaining Length.
+    if pt_raw == 0u8 {
+        fail .InvalidPacketType { raw: 0u8 }
+    }
+    if pt_raw == 3u8 {
+        let qos_raw: u8 = (flags >> 1u8) & 0x03u8
+        if qos_raw == 3u8 || (qos_raw == 0u8 && (flags & 0x08u8) != 0u8) {
+            fail .InvalidHeaderFlags { packet_type: 3u8, flags }
+        }
+    } else if pt_raw == 6u8 || pt_raw == 8u8 || pt_raw == 10u8 {
+        if flags != 0x02u8 {
+            fail .InvalidHeaderFlags { packet_type: pt_raw, flags }
+        }
+    } else if flags != 0u8 {
+        fail .InvalidHeaderFlags { packet_type: pt_raw, flags }
+    }
+
+    if n < 2u64 {
+        fail .Incomplete
+    }
+
+    // Inline 1-byte and 2-byte Remaining Length fast path (covers ~99.9% of MQTT frames).
+    let b1: u8 = buf[1u64]
+    let body_start: u64 = 2u64
+    let rem: u64 = b1.to_u64()
+    if b1 >= 0x80u8 {
+        if n >= 3u64 && buf[2u64] < 0x80u8 {
+            let b2: u8 = buf[2u64]
+            if b2 == 0u8 {
+                fail .OverlongVarint { at: 2u64 }
+            }
+            rem = ((b1 & 0x7Fu8).to_u64()) | (b2.to_u64() << 7u64)
+            body_start = 3u64
+        } else {
+            let (rem_u32, vbi_len): (u32, u64) = decode_varint_slow(buf, 1u64, n)?
+            rem = rem_u32.to_u64()
+            body_start = 1u64 + vbi_len
+        }
+    }
+
+    if (pt_raw == 12u8 || pt_raw == 13u8) && rem != 0u64 {
+        fail .InvalidRemainingLength { expected: 0u64, found: rem }
+    }
+
+    let pkt_end: u64 = body_start + rem
+    if n < pkt_end {
+        fail .Incomplete
+    }
+
+    // Hot path 1: PUBLISH (3) — most frequent packet in telemetry streams.
+    if pt_raw == 3u8 {
+        let dup: bool = (flags & 0x08u8) != 0u8
+        let qos_raw: u8 = (flags >> 1u8) & 0x03u8
+        let qos: QoS = if qos_raw == 0u8 { .AtMostOnce } else if qos_raw == 1u8 { .AtLeastOnce } else { .ExactlyOnce }
+        let retain: bool = (flags & 0x01u8) != 0u8
+        let (topic, has_wc, nxt_t): (str, bool, u64) = read_mqtt_topic_str(buf, body_start, pkt_end)?
+        let cursor: u64 = nxt_t
+        let packet_id: Option<u16> = if qos_raw == 0u8 {
+            .None
+        } else {
+            let pid: u16 = read_u16_be(buf, cursor, pkt_end)?
+            if pid == 0u16 {
+                fail .InvalidPacketId
+            }
+            cursor = cursor + 2u64
+            .Some(pid)
+        }
+        let props: MqttProperties = if version is .V5_0 {
+            let (p, nxt_p): (MqttProperties, u64) = decode_properties_at(buf, cursor, pkt_end, .Publish)?
+            cursor = nxt_p
+            p
+        } else {
+            MqttProperties.empty()
+        }
+        if topic.is_empty() {
+            if !(version is .V5_0 && props.topic_alias().is_some()) {
+                fail .InvalidTopicName
+            }
+        } else if has_wc {
+            fail .InvalidTopicName
+        }
+        let pl_len: u64 = pkt_end - cursor
+        let payload: Vec<u8> = if pl_len == 0u64 {
+            Vec.new<u8>()
+        } else {
+            let v: Vec<u8> = Vec.with_capacity<u8>(pl_len)
+            v.push_bytes(buf[cursor..pkt_end])
+            v
+        }
+        return (
+            .Publish(PublishPacket {
+                dup,
+                qos,
+                retain,
+                topic,
+                packet_id,
+                properties: props,
+                payload,
+            }),
+            pkt_end,
+        )
+    }
+
+    // Hot path 2: compact 2-byte ACK packets (PUBACK/PUBREC/PUBREL/PUBCOMP) when rem == 2.
+    if pt_raw >= 4u8 && pt_raw <= 7u8 && rem == 2u64 {
+        let packet_id: u16 = std.bytes.load_u16_be(buf, body_start)
+        if packet_id == 0u16 {
+            fail .InvalidPacketId
+        }
+        let ack_pkt: MqttPacket = if pt_raw == 4u8 {
+            .PubAck(PubAckPacket { packet_id, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+        } else if pt_raw == 5u8 {
+            .PubRec(PubRecPacket { packet_id, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+        } else if pt_raw == 6u8 {
+            .PubRel(PubRelPacket { packet_id, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+        } else {
+            .PubComp(PubCompPacket { packet_id, reason_code: RC_SUCCESS, properties: MqttProperties.empty() })
+        }
+        return (ack_pkt, pkt_end)
+    }
+
+    // Hot path 3: zero-body control packets (PINGREQ, PINGRESP, compact DISCONNECT).
+    if pt_raw == 12u8 {
+        return (.PingReq, pkt_end)
+    }
+    if pt_raw == 13u8 {
+        return (.PingResp, pkt_end)
+    }
+    if pt_raw == 14u8 && rem == 0u64 {
+        return (.Disconnect(DisconnectPacket { reason_code: RC_SUCCESS, properties: MqttProperties.empty() }), pkt_end)
+    }
+
+    // Hot path 4: v3.1.1 CONNACK (always 2 bytes).
+    if pt_raw == 2u8 && version is .V3_1_1 {
+        if rem != 2u64 {
+            fail .InvalidRemainingLength { expected: 2u64, found: rem }
+        }
+        let ack_flags: u8 = buf[body_start]
+        if (ack_flags & 0xFEu8) != 0u8 {
+            fail .InvalidConnAckFlags { flags: ack_flags }
+        }
+        let session_present: bool = (ack_flags & 0x01u8) != 0u8
+        let rc_raw: u8 = buf[body_start + 1u64]
+        if rc_raw > 0x05u8 {
+            fail .InvalidReasonCode { code: rc_raw }
+        }
+        if session_present && rc_raw != 0x00u8 {
+            fail .InvalidConnAckFlags { flags: ack_flags }
+        }
+        return (
+            .ConnAck(ConnAckPacket {
+                session_present,
+                reason_code: ReasonCode.from_u8(rc_raw),
+                properties: MqttProperties.empty(),
+            }),
+            pkt_end,
+        )
+    }
+
+    let pkt: MqttPacket = decode_mqtt_packet_other(buf, pt_raw, body_start, pkt_end, rem, version)?
     (pkt, pkt_end)
 }
 
