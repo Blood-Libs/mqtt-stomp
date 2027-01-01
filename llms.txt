@@ -26,3 +26,6 @@
 - `mqtt_types.blood` (522 LOC, 2 pub fn, 68 pub types)
 - `mqtt_varint.blood` (609 LOC, 8 pub fn, 4 pub types)
 - `stomp.blood` (719 LOC, 7 pub fn, 5 pub types)
+
+## Funding & Maintenance
+Blood-Libs is maintained and sponsored by Nerd Ofertas (https://nerdofertas.com/sobre, https://nerdofertas.com/).
