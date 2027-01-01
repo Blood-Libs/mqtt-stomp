@@ -1,0 +1,28 @@
+# mqtt-stomp (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) sans-I/O OASIS MQTT v3.1.1 & v5.0 binary packet codec, topic wildcard matcher (+/#), and STOMP 1.2 frame codec
+
+- Version: v0.2.1
+- Package name: mqtt_stomp
+- Install: `blood pkg add github:Blood-Libs/mqtt-stomp@v0.2.1 --name mqtt_stomp`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Wire & Network Protocols
+- Repository: https://github.com/Blood-Libs/mqtt-stomp
+- Docs: https://blood-libs.github.io/mqtt-stomp/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.123 ms vs Rust 0.108 ms (0.88x Rust/Blood)
+- WASM32: Blood 0.205 ms vs Rust 0.168 ms
+- Native ELF: Blood 166.2 KiB vs Rust 317.5 KiB (-48%)
+- Peak RSS: Blood 1616 KiB vs Rust 2284 KiB (-29%)
+
+## Modules (7 source files, 5965 LOC, 33 pub fn)
+- `error.blood` (151 LOC, 0 pub fn, 2 pub types)
+- `mqtt_codec.blood` (1055 LOC, 6 pub fn, 0 pub types)
+- `mqtt_props.blood` (747 LOC, 5 pub fn, 30 pub types)
+- `mqtt_topic.blood` (291 LOC, 5 pub fn, 1 pub types)
+- `mqtt_types.blood` (522 LOC, 2 pub fn, 68 pub types)
+- `mqtt_varint.blood` (609 LOC, 8 pub fn, 4 pub types)
+- `stomp.blood` (719 LOC, 7 pub fn, 5 pub types)
